@@ -1,0 +1,725 @@
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type {
+  AddonPlugin,
+  AgentActivityEntry,
+  AppBootstrapData,
+  AppSettings,
+  AuthMode,
+  BrainLookupEvent,
+  EffortLevel,
+  ExecutionRequest,
+  GenerativeUiItem,
+  MarketplaceItem,
+  MarketplaceSource,
+  Mission,
+  ProviderId,
+  ProviderStatus,
+  RestrictionRule,
+  SkillItem,
+  StreamEvent,
+  SubAgentTemplate,
+  UsageLimitsUpdate,
+} from '@shared/types';
+import { PROVIDER_ORDER } from '@shared/providers-meta';
+import { SecretVault } from './security/vault';
+import { LocalStore } from './storage/store';
+import { PROVIDER_REGISTRY } from './providers/registry';
+import { fetchElevenLabsVoices } from './providers/elevenlabs';
+import { OrchestratorEngine } from './orchestrator/engine';
+import { ProjectBrainService } from './services/brain';
+import { CodeSamplerService } from './services/codesampler';
+import { ExtensionsService } from './services/extensions';
+import { WorkbenchService } from './services/workbench';
+import { UsageService } from './services/usage';
+import { MarketplaceService } from './services/marketplace';
+
+// RAM optimization flags for Chromium / V8
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=384 --expose-gc');
+app.commandLine.appendSwitch('disk-cache-size', String(32 * 1024 * 1024));
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'dopeyes-asset',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
+let mainWindow: BrowserWindow | null = null;
+let vault: SecretVault;
+let store: LocalStore;
+let brainService: ProjectBrainService;
+let codeSamplerService: CodeSamplerService;
+let extensionsService: ExtensionsService;
+let workbenchService: WorkbenchService;
+let usageService: UsageService;
+let marketplaceService: MarketplaceService;
+let orchestrator: OrchestratorEngine;
+const statusCache = {} as Record<ProviderId, ProviderStatus>;
+
+function sendToRenderer(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+async function checkProviderStatus(id: ProviderId): Promise<ProviderStatus> {
+  const adapter = PROVIDER_REGISTRY[id];
+  const config = store.getProviderConfig(id, vault);
+  const ctx = orchestrator.createProviderContext();
+  const status = await adapter.checkStatus(config, ctx);
+  statusCache[id] = status;
+  if (status.connected && status.quotaLabel) {
+    // Parse live percent if ElevenLabs formatted "X / Y caracteres disponibles"
+    let pct: number | undefined;
+    const ratio = status.quotaLabel.match(/([\d,.\s]+)\s*\/\s*([\d,.\s]+)/);
+    if (ratio) {
+      const rem = Number(ratio[1].replace(/[^\d]/g, ''));
+      const lim = Number(ratio[2].replace(/[^\d]/g, ''));
+      if (lim > 0) pct = Math.round((rem / lim) * 100);
+    }
+    usageService?.recordLiveApiQuota(id, {
+      remainingLabel: status.quotaLabel,
+      percentLeft: pct,
+    });
+  }
+  return status;
+}
+
+async function refreshAllStatuses(targetId?: ProviderId): Promise<Record<ProviderId, ProviderStatus>> {
+  if (targetId) {
+    await checkProviderStatus(targetId);
+    return { ...statusCache };
+  }
+  await Promise.all(PROVIDER_ORDER.map((id) => checkProviderStatus(id)));
+  return { ...statusCache };
+}
+
+function registerAssetProtocol(): void {
+  protocol.handle('dopeyes-asset', async (request) => {
+    try {
+      const url = new URL(request.url);
+      const rawPath = url.searchParams.get('path');
+      if (!rawPath) return new Response('Missing path', { status: 400 });
+
+      const resolved = path.resolve(rawPath);
+      const allowedRoot = path.resolve(store.getArtifactsDir());
+      if (!resolved.toLowerCase().startsWith(allowedRoot.toLowerCase())) {
+        return new Response('Forbidden path', { status: 403 });
+      }
+      if (!fs.existsSync(resolved)) {
+        return new Response('Not found', { status: 404 });
+      }
+      return net.fetch(pathToFileURL(resolved).toString());
+    } catch (err) {
+      return new Response(err instanceof Error ? err.message : 'Asset error', { status: 500 });
+    }
+  });
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('dopeyes:bootstrap', async (): Promise<AppBootstrapData> => {
+    const statuses = await refreshAllStatuses();
+    const settings = store.getSettings();
+    return {
+      configs: store.getAllProviderConfigs(vault),
+      statuses,
+      missions: store.getMissions(),
+      artifacts: store.getArtifacts(),
+      settings,
+      encryptionAvailable: vault.isEncryptionAvailable(),
+      artifactsDir: store.getArtifactsDir(),
+      brain: brainService.getBrain(settings.workspaceDir),
+      extensions: extensionsService.getState(),
+      activities: store.getActivities(),
+      generativeUis: store.getGenerativeUis(),
+      usage: usageService.getSummary(),
+    };
+  });
+
+  ipcMain.handle('dopeyes:refreshStatuses', async (_e, providerId?: ProviderId) => {
+    return refreshAllStatuses(providerId);
+  });
+
+  ipcMain.handle('dopeyes:syncProviderModels', async (_e, id: ProviderId) => {
+    const apiKey = vault.getApiKey(id);
+    const currentCfg = store.getProviderConfig(id, vault);
+    if (!apiKey) {
+      return {
+        models: currentCfg.customModels ?? [],
+        config: currentCfg,
+        message: 'Necesitas guardar una API Key para sincronizar el catálogo en vivo desde el proveedor.',
+      };
+    }
+
+    const discovered: string[] = [];
+    try {
+      if (id === 'claude') {
+        const res = await fetch('https://api.anthropic.com/v1/models', {
+          headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as { data?: Array<{ id: string }> };
+          for (const m of json.data ?? []) if (m.id) discovered.push(m.id);
+        }
+      } else if (id === 'codex') {
+        const res = await fetch('https://api.openai.com/v1/models', {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as { data?: Array<{ id: string }> };
+          for (const m of json.data ?? []) {
+            if (/^(gpt-|o\d|codex)/i.test(m.id)) discovered.push(m.id);
+          }
+        }
+      } else if (id === 'antigravity') {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+          { signal: AbortSignal.timeout(12000) }
+        );
+        if (res.ok) {
+          const json = (await res.json()) as {
+            models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
+          };
+          for (const m of json.models ?? []) {
+            if (m.supportedGenerationMethods?.includes('generateContent')) {
+              discovered.push(m.name.replace(/^models\//, ''));
+            }
+          }
+        }
+      } else if (id === 'elevenlabs') {
+        const res = await fetch('https://api.elevenlabs.io/v1/models', {
+          headers: { 'xi-api-key': apiKey },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as Array<{ model_id: string }>;
+          for (const m of json ?? []) if (m.model_id) discovered.push(m.model_id);
+        }
+      }
+    } catch (err) {
+      return {
+        models: currentCfg.customModels ?? [],
+        config: currentCfg,
+        message: err instanceof Error ? err.message : 'No se pudieron consultar modelos.',
+      };
+    }
+
+    const merged = Array.from(new Set([...discovered, ...(currentCfg.customModels ?? [])])).slice(0, 60);
+    store.updateProviderConfig(id, { customModels: merged });
+    const updatedCfg = store.getProviderConfig(id, vault);
+    workbenchService.log(
+      'Main',
+      'success',
+      `Modelos sincronizados para ${id}: ${discovered.length} modelos detectados en vivo.`
+    );
+    return {
+      models: merged,
+      config: updatedCfg,
+      message:
+        discovered.length > 0
+          ? `Sincronizados ${discovered.length} modelos en vivo desde tu cuenta.`
+          : 'No se recibieron modelos nuevos (revisa tu API Key).',
+    };
+  });
+
+  ipcMain.handle(
+    'dopeyes:updateProviderConfig',
+    async (
+      _e,
+      payload: {
+        id: ProviderId;
+        mode?: AuthMode;
+        model?: string;
+        effort?: EffortLevel;
+        customModels?: string[];
+        apiKey?: string;
+        clearApiKey?: boolean;
+        customCliPath?: string;
+        extra?: Record<string, string>;
+      }
+    ) => {
+      if (payload.clearApiKey) {
+        vault.deleteApiKey(payload.id);
+      } else if (typeof payload.apiKey === 'string' && payload.apiKey.trim()) {
+        vault.setApiKey(payload.id, payload.apiKey);
+      }
+
+      const updates: {
+        mode?: AuthMode;
+        model?: string;
+        effort?: EffortLevel;
+        customModels?: string[];
+        customCliPath?: string;
+        extra?: Record<string, string>;
+      } = {};
+      if (payload.mode) updates.mode = payload.mode;
+      if (payload.model) updates.model = payload.model;
+      if (payload.effort) updates.effort = payload.effort;
+      if (payload.customModels) updates.customModels = payload.customModels;
+      if (payload.customCliPath !== undefined) updates.customCliPath = payload.customCliPath || undefined;
+      if (payload.extra) updates.extra = payload.extra;
+
+      if (Object.keys(updates).length > 0) {
+        store.updateProviderConfig(payload.id, updates);
+      }
+
+      const status = await checkProviderStatus(payload.id);
+      const config = store.getProviderConfig(payload.id, vault);
+      return { config, status };
+    }
+  );
+
+  ipcMain.handle('dopeyes:startOAuthLogin', async (_e, id: ProviderId) => {
+    const adapter = PROVIDER_REGISTRY[id];
+    if (!adapter.startOAuthLogin) return { ok: false, message: 'Este proveedor utiliza API Key.' };
+    return adapter.startOAuthLogin(store.getProviderConfig(id, vault));
+  });
+
+  ipcMain.handle('dopeyes:logoutCli', async (_e, id: ProviderId) => {
+    const adapter = PROVIDER_REGISTRY[id];
+    if (!adapter.logoutCli) return { ok: false, message: 'Este proveedor no tiene sesión CLI.' };
+    const res = await adapter.logoutCli(store.getProviderConfig(id, vault));
+    await checkProviderStatus(id);
+    return res;
+  });
+
+  ipcMain.handle('dopeyes:installCli', async (_e, id: ProviderId) => {
+    const adapter = PROVIDER_REGISTRY[id];
+    if (!adapter.installCli) return { ok: false, message: 'No hay instalador automático.' };
+    return adapter.installCli();
+  });
+
+  ipcMain.handle('dopeyes:executeDirect', async (_e, req: ExecutionRequest) => {
+    return orchestrator.executeDirect(req);
+  });
+
+  ipcMain.handle(
+    'dopeyes:delegateSubAgent',
+    async (
+      _e,
+      payload: {
+        subAgentId: string;
+        prompt: string;
+        workspaceDir?: string;
+        extraSkillIds?: string[];
+        useBrain?: boolean;
+      }
+    ) => orchestrator.delegateSubAgent(payload)
+  );
+
+  ipcMain.handle('dopeyes:cancelRun', async (_e, runId: string) => ({
+    ok: orchestrator.cancelRun(runId),
+  }));
+
+  ipcMain.handle(
+    'dopeyes:planMission',
+    async (
+      _e,
+      payload: {
+        goal: string;
+        coordinator: ProviderId;
+        coordinatorModel?: string;
+        workspaceDir: string;
+        enabledProviders?: ProviderId[];
+        skillIds?: string[];
+        useBrain?: boolean;
+      }
+    ) => {
+      const statuses = Object.keys(statusCache).length ? statusCache : await refreshAllStatuses();
+      return orchestrator.planMission(payload, statuses);
+    }
+  );
+
+  ipcMain.handle('dopeyes:saveMission', async (_e, mission: Mission) => {
+    const saved = store.upsertMission(mission);
+    sendToRenderer('dopeyes:missionUpdate', saved);
+    return saved;
+  });
+
+  ipcMain.handle('dopeyes:deleteMission', async (_e, missionId: string) => {
+    store.deleteMission(missionId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('dopeyes:executeMission', async (_e, missionId: string) =>
+    orchestrator.executeMission(missionId)
+  );
+
+  ipcMain.handle('dopeyes:executeMissionStep', async (_e, missionId: string, stepId: string) =>
+    orchestrator.executeMissionStep(missionId, stepId)
+  );
+
+  ipcMain.handle('dopeyes:cancelMission', async (_e, missionId: string) => ({
+    ok: orchestrator.cancelMission(missionId),
+  }));
+
+  ipcMain.handle('dopeyes:getElevenLabsVoices', async () => {
+    const apiKey = vault.getApiKey('elevenlabs');
+    if (!apiKey) return [];
+    return fetchElevenLabsVoices(apiKey);
+  });
+
+  ipcMain.handle('dopeyes:updateSettings', async (_e, partial: Partial<AppSettings>) =>
+    store.updateSettings(partial)
+  );
+
+  ipcMain.handle('dopeyes:pickFolder', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory'],
+      title: 'Seleccionar carpeta de trabajo para los agentes',
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle('dopeyes:pickImageFile', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      title: 'Seleccionar imagen de referencia para Tripo3D',
+      filters: [{ name: 'Imágenes', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle('dopeyes:pickJsonFile', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      title: 'Importar manifiesto JSON de Plugin / Addon',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle('dopeyes:openPathInExplorer', async (_e, filePath: string) => {
+    if (fs.existsSync(filePath)) shell.showItemInFolder(filePath);
+    else await shell.openPath(store.getArtifactsDir());
+  });
+
+  ipcMain.handle('dopeyes:openExternalUrl', async (_e, url: string) => {
+    if (/^https?:\/\//i.test(url)) await shell.openExternal(url);
+  });
+
+  // CodeSampler IPC
+  ipcMain.handle('dopeyes:getCodeChanges', async (_e, workspaceDir?: string) =>
+    codeSamplerService.getChanges(workspaceDir || store.getSettings().workspaceDir)
+  );
+  ipcMain.handle('dopeyes:captureCodeBaseline', async (_e, workspaceDir?: string) =>
+    codeSamplerService.captureBaseline(workspaceDir || store.getSettings().workspaceDir)
+  );
+  ipcMain.handle('dopeyes:revertCodeFile', async (_e, filePath: string, workspaceDir?: string) =>
+    codeSamplerService.revertFile(workspaceDir || store.getSettings().workspaceDir, filePath)
+  );
+  ipcMain.handle('dopeyes:readWorkspaceFile', async (_e, filePath: string, workspaceDir?: string) =>
+    codeSamplerService.readWorkspaceFile(workspaceDir || store.getSettings().workspaceDir, filePath)
+  );
+
+  // Project Brain IPC
+  ipcMain.handle('dopeyes:generateProjectBrain', async (_e, workspaceDir?: string) => {
+    const target = workspaceDir || store.getSettings().workspaceDir;
+    workbenchService.log('Cerebro', 'info', `Indexando proyecto y generando hilos de funciones en ${target}...`);
+    const brain = brainService.generateBrain(target);
+    workbenchService.log(
+      'Cerebro',
+      'success',
+      `Cerebro listo: ${brain.totalFiles} archivos, ${brain.totalSymbols} símbolos, ${brain.threads.length} hilos.`
+    );
+    return brain;
+  });
+  ipcMain.handle('dopeyes:getProjectBrain', async (_e, workspaceDir?: string) =>
+    brainService.getBrain(workspaceDir || store.getSettings().workspaceDir)
+  );
+  ipcMain.handle('dopeyes:queryProjectBrain', async (_e, query: string, workspaceDir?: string) =>
+    brainService.queryBrain(workspaceDir || store.getSettings().workspaceDir, query)
+  );
+
+  // Extensions IPC
+  ipcMain.handle('dopeyes:getExtensions', async () => extensionsService.getState());
+  ipcMain.handle('dopeyes:saveSkill', async (_e, skill: SkillItem) =>
+    extensionsService.saveSkill(skill)
+  );
+  ipcMain.handle('dopeyes:deleteSkill', async (_e, id: string) =>
+    extensionsService.deleteSkill(id)
+  );
+  ipcMain.handle('dopeyes:savePlugin', async (_e, plugin: AddonPlugin) =>
+    extensionsService.savePlugin(plugin)
+  );
+  ipcMain.handle('dopeyes:deletePlugin', async (_e, id: string) =>
+    extensionsService.deletePlugin(id)
+  );
+  ipcMain.handle('dopeyes:importPluginFile', async (_e, filePath: string) =>
+    extensionsService.importPluginFile(filePath)
+  );
+  ipcMain.handle('dopeyes:saveRestriction', async (_e, rule: RestrictionRule) =>
+    extensionsService.saveRestriction(rule)
+  );
+  ipcMain.handle('dopeyes:deleteRestriction', async (_e, id: string) =>
+    extensionsService.deleteRestriction(id)
+  );
+  ipcMain.handle('dopeyes:saveSubAgent', async (_e, subAgent: SubAgentTemplate) =>
+    extensionsService.saveSubAgent(subAgent)
+  );
+  ipcMain.handle('dopeyes:deleteSubAgent', async (_e, id: string) =>
+    extensionsService.deleteSubAgent(id)
+  );
+
+  // Generative UI & Activities IPC
+  ipcMain.handle('dopeyes:deleteGenerativeUi', async (_e, id: string) => {
+    store.deleteGenerativeUi(id);
+    return { ok: true };
+  });
+  ipcMain.handle('dopeyes:clearActivities', async () => {
+    store.clearActivities();
+    return { ok: true };
+  });
+
+  // VS Code Workbench IPC (Terminal, Problems, Output, Debug, Ports, Memory)
+  ipcMain.handle(
+    'dopeyes:createTerminal',
+    async (_e, payload?: { shell?: 'powershell' | 'cmd'; cwd?: string }) =>
+      workbenchService.createTerminal({
+        shell: payload?.shell,
+        cwd: payload?.cwd || store.getSettings().workspaceDir,
+      })
+  );
+  ipcMain.handle('dopeyes:writeTerminal', async (_e, sessionId: string, input: string) => ({
+    ok: workbenchService.writeTerminal(sessionId, input),
+  }));
+  ipcMain.handle('dopeyes:killTerminal', async (_e, sessionId: string) => ({
+    ok: workbenchService.killTerminal(sessionId),
+  }));
+  ipcMain.handle('dopeyes:listTerminals', async () => workbenchService.listTerminals());
+  ipcMain.handle('dopeyes:scanProblems', async (_e, workspaceDir?: string) =>
+    workbenchService.scanProblems(workspaceDir || store.getSettings().workspaceDir)
+  );
+  ipcMain.handle('dopeyes:getOutputLogs', async () => workbenchService.getOutputLogs());
+  ipcMain.handle('dopeyes:clearOutputLogs', async () => {
+    workbenchService.clearOutputLogs();
+    return { ok: true };
+  });
+  ipcMain.handle('dopeyes:evalDebugCommand', async (_e, command: string) =>
+    workbenchService.evalDebugCommand(command, {
+      getStatusSummary: () => statusCache,
+      getBrainSummary: () => {
+        const b = brainService.getBrain(store.getSettings().workspaceDir);
+        if (!b) return { indexed: false };
+        return {
+          indexed: true,
+          project: b.projectName,
+          stack: b.stack,
+          files: b.totalFiles,
+          symbols: b.totalSymbols,
+          threads: b.threads.length,
+          generatedAt: b.generatedAt,
+        };
+      },
+      getMissionsSummary: () =>
+        store.getMissions().slice(0, 10).map((m) => ({
+          id: m.id,
+          goal: m.goal.slice(0, 60),
+          status: m.status,
+          steps: m.steps.length,
+        })),
+      getActivitiesSummary: () =>
+        store.getActivities().slice(0, 10).map((a) => ({
+          agent: a.agentName,
+          provider: a.provider,
+          model: a.model,
+          status: a.status,
+          phase: a.phase,
+          brainHits: a.brainHits,
+        })),
+    })
+  );
+  ipcMain.handle('dopeyes:listOpenPorts', async () => workbenchService.listOpenPorts());
+  ipcMain.handle('dopeyes:killPortProcess', async (_e, pid: number) =>
+    workbenchService.killPortProcess(pid)
+  );
+  ipcMain.handle('dopeyes:getMemoryMetrics', async () => workbenchService.getMemoryMetrics());
+  ipcMain.handle('dopeyes:optimizeMemory', async () => workbenchService.optimizeMemory());
+
+  // Usage Left (5h + Weekly) IPC
+  ipcMain.handle('dopeyes:getUsageSummary', async () => usageService.getSummary());
+  ipcMain.handle('dopeyes:updateUsageLimits', async (_e, payload: UsageLimitsUpdate) =>
+    usageService.updateLimits(payload)
+  );
+  ipcMain.handle('dopeyes:resetUsageLedger', async (_e, provider?: ProviderId) =>
+    usageService.resetLedger(provider)
+  );
+
+  // Unified Marketplace IPC (Claude + ChatGPT/Codex + GitHub Top 5 Stars + Easy Install)
+  ipcMain.handle(
+    'dopeyes:searchMarketplace',
+    async (_e, payload: { query: string; source: MarketplaceSource | 'all' }) =>
+      marketplaceService.search(payload)
+  );
+  ipcMain.handle('dopeyes:inspectGithubRepoInstall', async (_e, fullName: string) =>
+    marketplaceService.inspectGithubRepoInstall(fullName)
+  );
+  ipcMain.handle(
+    'dopeyes:easyInstallMarketplaceItem',
+    async (
+      _e,
+      payload: { item: MarketplaceItem; runCliCommand?: string; workspaceDir?: string }
+    ) => {
+      const { item, runCliCommand, workspaceDir } = payload;
+      let extState = extensionsService.getState();
+
+      if (item.kind === 'skill') {
+        extState = extensionsService.saveSkill({
+          id: `mkt-${item.id}`,
+          name: item.name,
+          description: `${item.description} (${item.fullName})`,
+          category: 'custom',
+          instruction: item.skillInstruction || item.description,
+          enabled: true,
+        });
+      } else {
+        extState = extensionsService.savePlugin({
+          id: `mkt-${item.id}`,
+          name: item.name,
+          version: '1.0.0',
+          description: `${item.description} (${item.fullName})`,
+          kind: item.kind === 'mcp' ? 'plugin' : 'addon',
+          enabled: true,
+          promptHook: item.skillInstruction || undefined,
+          capabilities: [item.source, item.kind, ...(item.tags ?? []).slice(0, 3)],
+        });
+      }
+
+      if (runCliCommand?.trim()) {
+        const term = workbenchService.createTerminal({
+          shell: 'powershell',
+          cwd: workspaceDir || store.getSettings().workspaceDir,
+        });
+        setTimeout(() => {
+          workbenchService.writeTerminal(term.id, runCliCommand.trim());
+        }, 450);
+      }
+
+      workbenchService.log(
+        'Main',
+        'success',
+        `Instalado desde Marketplace: ${item.name} (${item.fullName})${runCliCommand ? ` + comando en Terminal` : ''}`
+      );
+      return {
+        ok: true,
+        message: runCliCommand
+          ? `"${item.name}" instalado en DopEyes y ejecutando comando de instalación en Terminal.`
+          : `"${item.name}" instalado y activado en DopEyes.`,
+        extensions: extState,
+      };
+    }
+  );
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1540,
+    height: 960,
+    minWidth: 1120,
+    minHeight: 720,
+    backgroundColor: '#0b0d12',
+    title: 'DopEyes — Modular AI Orchestration Hub',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      webviewTag: true,
+    },
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    void mainWindow.loadURL(devUrl);
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(() => {
+  vault = new SecretVault();
+  store = new LocalStore();
+  brainService = new ProjectBrainService();
+  codeSamplerService = new CodeSamplerService();
+  extensionsService = new ExtensionsService();
+  workbenchService = new WorkbenchService(
+    (ev) => sendToRenderer('dopeyes:terminalData', ev),
+    (ev) => sendToRenderer('dopeyes:terminalExit', ev),
+    (line) => sendToRenderer('dopeyes:outputLog', line)
+  );
+  usageService = new UsageService((summary) => sendToRenderer('dopeyes:usageUpdate', summary));
+  marketplaceService = new MarketplaceService();
+  orchestrator = new OrchestratorEngine(
+    vault,
+    store,
+    brainService,
+    extensionsService,
+    usageService,
+    (ev: StreamEvent) => {
+      if (ev.kind === 'error' && ev.error) {
+        workbenchService.log('Orquestador', 'error', `[${ev.provider}] ${ev.error}`);
+      } else if (ev.kind === 'brain' && ev.message) {
+        workbenchService.log('Cerebro', 'info', ev.message);
+      } else if (ev.kind === 'tool' && ev.message) {
+        workbenchService.log('CLIs', 'info', ev.message);
+      } else if (ev.kind === 'log' && ev.message?.includes('[Escudo Anti-Secretos]')) {
+        workbenchService.log('Main', 'warn', ev.message);
+      }
+      sendToRenderer('dopeyes:stream', ev);
+    },
+    (m: Mission) => sendToRenderer('dopeyes:missionUpdate', m),
+    (a: AgentActivityEntry) => {
+      if (a.status === 'completed' || a.status === 'failed') {
+        workbenchService.log(
+          'Orquestador',
+          a.status === 'completed' ? 'success' : 'error',
+          `${a.agentName} (${a.provider}/${a.model}): ${a.phase}`
+        );
+      }
+      sendToRenderer('dopeyes:activityUpdate', a);
+    },
+    (ui: GenerativeUiItem) => {
+      workbenchService.log('Orquestador', 'success', `UI Generativa creada: ${ui.title}`);
+      sendToRenderer('dopeyes:generativeUiCreated', ui);
+    },
+    (lookup: BrainLookupEvent) => {
+      sendToRenderer('dopeyes:brainLookup', lookup);
+    }
+  );
+
+  workbenchService.log('Main', 'success', 'DopEyes iniciado en modo bajo consumo RAM.');
+  registerAssetProtocol();
+  registerIpcHandlers();
+  createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('before-quit', () => {
+  workbenchService?.killAllTerminals();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
