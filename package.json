@@ -2,6 +2,8 @@
   "name": "dopeyes",
   "version": "0.1.0",
   "description": "DopEyes — Centro de mando local para orquestar tus suscripciones de IA (Claude, Antigravity, Codex, Tripo y ElevenLabs)",
+  "author": "Rudis Cordones Gomez",
+  "license": "MIT",
   "main": "dist-electron/main.cjs",
   "private": true,
   "scripts": {

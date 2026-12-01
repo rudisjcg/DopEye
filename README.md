@@ -262,3 +262,9 @@ pnpm run dist:win
 2. **Genera el Cerebro**: pulsa **Generar Cerebro** en la barra superior y explora tu código en **Cerebro Proyecto** (*Cerebro Matrix* o *Lista*).
 3. **Autoriza tus IAs**: ve a **Conexiones & Auth**, inicia sesión por OAuth en tus CLIs o guarda tus API Keys cifradas, y selecciona tu plan (`Pro / Max / Plus`) para monitorear tus ventanas de **5h y 7d**.
 4. **Orquesta**: ve al **Centro de Mando**, activa las **Skills** que necesites, ajusta el **Effort**, escribe tu meta y ejecuta tu plan multi-IA mientras ves los agentes en **Tracking**, los cambios en **CodeSampler** y los assets 3D/Audio en la **Bóveda**.
+
+---
+
+## Licencia
+
+Este proyecto está distribuido bajo la licencia **MIT**. Consulta el archivo [LICENSE](./LICENSE) para más detalles.
