@@ -184,6 +184,18 @@ export const codexAdapter: ProviderAdapter = {
       return await new Promise<ExecutionResult>((resolve, reject) => {
         const cliEffort = effort === 'max' ? 'high' : effort === 'xhigh' ? 'high' : effort;
         const cliArgs = ['exec', '--skip-git-repo-check', '-c', `model_reasoning_effort=${cliEffort}`];
+        if (req.blenderMcp) {
+          cliArgs.push(
+            '-c',
+            `mcp_servers.blender.command=${JSON.stringify(req.blenderMcp.command)}`,
+            '-c',
+            `mcp_servers.blender.args=${JSON.stringify(req.blenderMcp.args)}`,
+            '-c',
+            `mcp_servers.blender.env.BLENDER_HOST=${JSON.stringify(req.blenderMcp.host)}`,
+            '-c',
+            `mcp_servers.blender.env.BLENDER_PORT=${JSON.stringify(String(req.blenderMcp.port))}`
+          );
+        }
         if (model) cliArgs.push('-m', model);
         cliArgs.push('-');
         const child = spawnCliProcess(
@@ -204,6 +216,9 @@ export const codexAdapter: ProviderAdapter = {
           }
         });
 
+        child.stdin?.on('error', () => {
+          // Ignore EPIPE if process exits before consuming stdin
+        });
         child.stdin?.write(fullPrompt);
         child.stdin?.end();
 

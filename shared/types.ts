@@ -91,6 +91,14 @@ export interface ExecutionRequest {
   stepId?: string;
   skillIds?: string[];
   useBrain?: boolean;
+  useBlenderMcp?: boolean;
+  mcpConfigPath?: string;
+  blenderMcp?: {
+    host: string;
+    port: number;
+    command: string;
+    args: string[];
+  };
   agentName?: string;
   agentRole?: string;
   parentRunId?: string;
@@ -295,11 +303,84 @@ export interface MarketplaceItem {
   tags: string[];
 }
 
+export interface MarketplaceInstallAction {
+  id: string;
+  type: 'dopeyes_skill' | 'dopeyes_plugin' | 'mcp_server' | 'cli_command' | 'blender_addon';
+  title: string;
+  target: string;
+  detail: string;
+  command?: string;
+  enabledByDefault: boolean;
+}
+
+export interface MarketplaceLinkAnalysis {
+  url: string;
+  urlType: 'github_repo' | 'github_file' | 'npm_package' | 'pypi_package' | 'raw_file' | 'webpage';
+  item: MarketplaceItem;
+  detectedKind: 'mcp' | 'skill' | 'plugin' | 'blender_addon';
+  summary: string;
+  whatWillInstall: MarketplaceInstallAction[];
+  detectedMcpConfig?: {
+    serverName: string;
+    command: string;
+    args: string[];
+    envKeys: string[];
+  };
+  requiredRuntimes: string[];
+  requiredEnvVars: string[];
+  filesDetected: string[];
+  readmeExcerpt: string;
+}
+
 export interface MarketplaceSearchResult {
   query: string;
   source: MarketplaceSource | 'all';
   items: MarketplaceItem[];
   githubFallbackUsed: boolean;
+  linkAnalysis?: MarketplaceLinkAnalysis;
+}
+
+// --- Blender MCP Live Tunnel ---
+export interface BlenderMcpConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  mcpCommand: string;
+  mcpArgs: string[];
+  autoExecuteBlocks: boolean;
+}
+
+export interface BlenderSceneObject {
+  name: string;
+  type?: string;
+  location?: number[];
+}
+
+export interface BlenderSceneSummary {
+  name?: string;
+  objectCount: number;
+  objects: BlenderSceneObject[];
+  materialsCount?: number;
+  activeObject?: string;
+  raw?: string;
+}
+
+export interface BlenderMcpStatus extends BlenderMcpConfig {
+  connected: boolean;
+  uvxInstalled: boolean;
+  mcpConfigPath: string;
+  claudeSynced?: boolean;
+  codexSynced?: boolean;
+  scene?: BlenderSceneSummary;
+  error?: string;
+  checkedAt: string;
+}
+
+export interface BlenderExecResult {
+  ok: boolean;
+  output: string;
+  error?: string;
+  scene?: BlenderSceneSummary;
 }
 
 // --- Extensions: Skills, Plugins, Addons, Restrictions, SubAgents ---
@@ -548,6 +629,7 @@ export interface AppBootstrapData {
   activities: AgentActivityEntry[];
   generativeUis: GenerativeUiItem[];
   usage: Record<ProviderId, ProviderUsageSummary>;
+  blender: BlenderMcpStatus;
 }
 
 export interface DopEyesAPI {
@@ -667,6 +749,25 @@ export interface DopEyesAPI {
     runCliCommand?: string;
     workspaceDir?: string;
   }) => Promise<{ ok: boolean; message: string; extensions: ExtensionsState }>;
+  analyzeMarketplaceUrl: (url: string) => Promise<MarketplaceLinkAnalysis>;
+  installAnalyzedLink: (payload: {
+    analysis: MarketplaceLinkAnalysis;
+    selectedActionIds: string[];
+    workspaceDir?: string;
+  }) => Promise<{ ok: boolean; message: string; extensions: ExtensionsState; executedCommands: string[] }>;
+
+  // Blender MCP Live Tunnel
+  getBlenderStatus: () => Promise<BlenderMcpStatus>;
+  updateBlenderConfig: (partial: Partial<BlenderMcpConfig>) => Promise<BlenderMcpStatus>;
+  testBlenderConnection: () => Promise<BlenderMcpStatus>;
+  syncBlenderMcpToClis: () => Promise<{
+    ok: boolean;
+    message: string;
+    details: string[];
+    status: BlenderMcpStatus;
+  }>;
+  executeBlenderPython: (code: string) => Promise<BlenderExecResult>;
+  exportBlenderAddon: () => Promise<{ ok: boolean; filePath: string; message: string }>;
 
   // Live Events
   onStreamEvent: (cb: (event: StreamEvent) => void) => () => void;

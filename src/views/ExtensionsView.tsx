@@ -4,8 +4,10 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  FileCode2,
   FolderOpen,
   Github,
+  Link2,
   Loader2,
   Plus,
   Puzzle,
@@ -18,11 +20,13 @@ import {
   Terminal,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   AddonPlugin,
   ExtensionsState,
   MarketplaceItem,
+  MarketplaceLinkAnalysis,
   MarketplaceSource,
   ProviderConfig,
   ProviderId,
@@ -72,6 +76,13 @@ export function ExtensionsView({
   const [inspectedMap, setInspectedMap] = useState<Record<string, InspectedGuide>>({});
   const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [linkAnalysis, setLinkAnalysis] = useState<MarketplaceLinkAnalysis | null>(null);
+  const [selectedActionIds, setSelectedActionIds] = useState<string[]>([]);
+  const [installingLink, setInstallingLink] = useState(false);
+
+  const isUrlQuery = /^(?:https?:\/\/|(?:www\.)?(?:github\.com|raw\.githubusercontent\.com|npmjs\.com|pypi\.org)\/)/i.test(
+    mktQuery.trim()
+  );
 
   // New Skill / Plugin / Restriction / Sub-Agent forms
   const [skillName, setSkillName] = useState('');
@@ -105,10 +116,49 @@ export function ExtensionsView({
       const res = await window.dopeyes.searchMarketplace({ query, source });
       setMktItems(res.items);
       setGithubFallbackUsed(res.githubFallbackUsed);
+      if (res.linkAnalysis) {
+        setLinkAnalysis(res.linkAnalysis);
+        setSelectedActionIds(
+          res.linkAnalysis.whatWillInstall
+            .filter((a) => a.enabledByDefault)
+            .map((a) => a.id)
+        );
+      } else {
+        setLinkAnalysis(null);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Error buscando en Marketplace', 'error');
     } finally {
       setMktLoading(false);
+    }
+  };
+
+  const toggleLinkAction = (actionId: string) => {
+    setSelectedActionIds((prev) =>
+      prev.includes(actionId) ? prev.filter((id) => id !== actionId) : [...prev, actionId]
+    );
+  };
+
+  const handleInstallAnalyzedLink = async () => {
+    if (!linkAnalysis) return;
+    if (selectedActionIds.length === 0) {
+      onNotify('Selecciona al menos un elemento de la lista antes de instalar.', 'error');
+      return;
+    }
+    setInstallingLink(true);
+    try {
+      const res = await window.dopeyes.installAnalyzedLink({
+        analysis: linkAnalysis,
+        selectedActionIds,
+        workspaceDir,
+      });
+      onExtensionsUpdated(res.extensions);
+      if (res.executedCommands.length > 0) onOpenTerminal();
+      onNotify(res.message, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Error instalando desde el enlace', 'error');
+    } finally {
+      setInstallingLink(false);
     }
   };
 
@@ -301,11 +351,15 @@ export function ExtensionsView({
         {/* MARKETPLACE TAB */}
         {tab === 'marketplace' && (
           <div className="space-y-4">
-            {/* Search + Source Selector */}
+            {/* Search + Link Analyzer + Source Selector */}
             <div className="rounded-2xl border border-zinc-800 bg-[#121620] p-4 space-y-3">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 min-w-[220px]">
-                  <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  {isUrlQuery ? (
+                    <Link2 className="w-3.5 h-3.5 text-cyan-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  )}
                   <input
                     type="text"
                     value={mktQuery}
@@ -313,18 +367,32 @@ export function ExtensionsView({
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') void runMarketplaceSearch(mktQuery, mktSource);
                     }}
-                    placeholder="Buscar skills, plugins, MCPs (ej: figma, postgres, unity, browser, docker)..."
-                    className="w-full bg-zinc-950 border border-zinc-800 focus:border-indigo-500 rounded-xl pl-9 pr-3 py-2 text-xs text-zinc-100 outline-none"
+                    placeholder="Buscar skills/MCPs o pegar un link (GitHub, npm, PyPI, SKILL.md) para analizar qué instalará..."
+                    className={`w-full bg-zinc-950 border rounded-xl pl-9 pr-3 py-2 text-xs text-zinc-100 outline-none transition ${
+                      isUrlQuery
+                        ? 'border-cyan-500/60 focus:border-cyan-400'
+                        : 'border-zinc-800 focus:border-indigo-500'
+                    }`}
                   />
                 </div>
                 <button
                   type="button"
                   disabled={mktLoading}
                   onClick={() => void runMarketplaceSearch(mktQuery, mktSource)}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                  className={`px-4 py-2 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 transition ${
+                    isUrlQuery
+                      ? 'bg-cyan-600 hover:bg-cyan-500'
+                      : 'bg-indigo-600 hover:bg-indigo-500'
+                  }`}
                 >
-                  {mktLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
-                  Buscar
+                  {mktLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : isUrlQuery ? (
+                    <Link2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  {isUrlQuery ? 'Analizar Link' : 'Buscar'}
                 </button>
               </div>
 
@@ -355,14 +423,255 @@ export function ExtensionsView({
                     </button>
                   ))}
                 </div>
-                {githubFallbackUsed && (
+                {isUrlQuery ? (
+                  <span className="text-[11px] text-cyan-300 flex items-center gap-1">
+                    <Link2 className="w-3.5 h-3.5" />
+                    Link detectado — pulsa Enter para analizar qué instalará antes de confirmar
+                  </span>
+                ) : githubFallbackUsed ? (
                   <span className="text-[11px] text-emerald-300 flex items-center gap-1">
                     <Github className="w-3.5 h-3.5" />
                     Incluyendo Top 5 repos de GitHub con más ⭐
                   </span>
-                )}
+                ) : null}
               </div>
             </div>
+
+            {/* Analyzed Link Pre-Install Preview ("Qué instalará") */}
+            {linkAnalysis && (
+              <div className="rounded-2xl border border-cyan-500/40 bg-[#101826] p-5 space-y-4 shadow-xl shadow-cyan-950/30">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-500/40 text-cyan-200">
+                        <Link2 className="w-3 h-3" />
+                        Análisis de Link
+                      </span>
+                      <span className="text-[10.5px] font-mono uppercase px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/35 text-indigo-200">
+                        {linkAnalysis.detectedKind === 'blender_addon'
+                          ? 'BLENDER ADDON'
+                          : linkAnalysis.detectedKind.toUpperCase()}
+                      </span>
+                      {linkAnalysis.item.stars > 0 && (
+                        <span className="text-[10.5px] font-mono text-amber-300 flex items-center gap-1">
+                          <Star className="w-3 h-3 fill-amber-300" />
+                          {linkAnalysis.item.stars.toLocaleString()}
+                        </span>
+                      )}
+                      {linkAnalysis.item.license && (
+                        <span className="text-[10.5px] font-mono text-zinc-400">
+                          {linkAnalysis.item.license}
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-sm font-bold text-white">{linkAnalysis.item.name}</h2>
+                    <p className="text-xs text-zinc-300">{linkAnalysis.summary}</p>
+                    <div className="text-[10.5px] font-mono text-cyan-300/80 truncate">
+                      {linkAnalysis.url}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => window.dopeyes.openExternalUrl(linkAnalysis.url)}
+                      className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300"
+                      title="Abrir link en navegador"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLinkAnalysis(null)}
+                      className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-white"
+                      title="Cerrar análisis"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Security Summary */}
+                <div
+                  className={`rounded-xl px-3 py-2 text-[11px] border flex items-start gap-2 ${
+                    linkAnalysis.item.safetyLevel === 'safe'
+                      ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200'
+                      : linkAnalysis.item.safetyLevel === 'review'
+                        ? 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                        : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                  }`}
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">
+                      {linkAnalysis.item.safetyLevel === 'safe'
+                        ? 'Chequeo seguro'
+                        : linkAnalysis.item.safetyLevel === 'review'
+                          ? 'Revisar antes de instalar'
+                          : 'Precaución detectada'}
+                      :
+                    </span>{' '}
+                    {linkAnalysis.item.safetyNotes.join(' · ')}
+                  </div>
+                </div>
+
+                {/* Runtimes, Env Vars & Detected Files */}
+                {(linkAnalysis.requiredRuntimes.length > 0 ||
+                  linkAnalysis.requiredEnvVars.length > 0 ||
+                  linkAnalysis.filesDetected.length > 0) && (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px]">
+                    {linkAnalysis.requiredRuntimes.length > 0 && (
+                      <div className="rounded-xl bg-zinc-950/80 border border-zinc-800 p-2.5 space-y-1">
+                        <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                          Requisitos detectados
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {linkAnalysis.requiredRuntimes.map((rt) => (
+                            <span
+                              key={rt}
+                              className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 font-mono text-[10px]"
+                            >
+                              {rt}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {linkAnalysis.requiredEnvVars.length > 0 && (
+                      <div className="rounded-xl bg-zinc-950/80 border border-zinc-800 p-2.5 space-y-1">
+                        <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                          Variables de entorno mencionadas
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {linkAnalysis.requiredEnvVars.map((ev) => (
+                            <span
+                              key={ev}
+                              className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-200 font-mono text-[10px]"
+                            >
+                              {ev}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {linkAnalysis.filesDetected.length > 0 && (
+                      <div className="rounded-xl bg-zinc-950/80 border border-zinc-800 p-2.5 space-y-1">
+                        <div className="text-[10px] uppercase tracking-wider text-zinc-500 flex items-center gap-1">
+                          <FileCode2 className="w-3 h-3" />
+                          Archivos clave encontrados
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {linkAnalysis.filesDetected.slice(0, 6).map((f) => (
+                            <span
+                              key={f}
+                              className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300 font-mono text-[10px]"
+                            >
+                              {f}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Exact "What Will Be Installed" Checklist */}
+                <div className="space-y-2">
+                  <div className="text-xs font-bold text-white">
+                    ¿Qué se instalará? (elige qué aplicar antes de confirmar)
+                  </div>
+                  <div className="space-y-2">
+                    {linkAnalysis.whatWillInstall.map((action) => {
+                      const checked = selectedActionIds.includes(action.id);
+                      const isInfoOnly = action.type === 'blender_addon';
+                      return (
+                        <label
+                          key={action.id}
+                          className={`block rounded-xl border p-3 transition ${
+                            isInfoOnly
+                              ? 'bg-orange-500/5 border-orange-500/25'
+                              : checked
+                                ? 'bg-cyan-500/10 border-cyan-500/40 cursor-pointer'
+                                : 'bg-zinc-950/70 border-zinc-800 hover:border-zinc-700 cursor-pointer'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5">
+                            {!isInfoOnly && (
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleLinkAction(action.id)}
+                                className="mt-0.5 accent-cyan-500"
+                              />
+                            )}
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-white">
+                                  {action.title}
+                                </span>
+                                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300">
+                                  {action.target}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                                {action.detail}
+                              </p>
+                              {action.command && (
+                                <div className="mt-1 px-2.5 py-1.5 rounded-lg bg-black/70 border border-zinc-800 font-mono text-[11px] text-cyan-200 overflow-x-auto">
+                                  $ {action.command}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {linkAnalysis.readmeExcerpt && (
+                  <details className="text-[11px] text-zinc-400">
+                    <summary className="cursor-pointer hover:text-zinc-200">
+                      Ver extracto del README / documentación analizada
+                    </summary>
+                    <pre className="mt-1.5 p-2.5 rounded-xl bg-zinc-950 border border-zinc-800 whitespace-pre-wrap font-mono text-[10px] max-h-36 overflow-y-auto">
+                      {linkAnalysis.readmeExcerpt}
+                    </pre>
+                  </details>
+                )}
+
+                {/* Confirm / Cancel Row */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
+                  <span className="text-[11px] text-zinc-400">
+                    Nada se instala ni ejecuta hasta que presiones confirmar.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLinkAnalysis(null)}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-300"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={installingLink || selectedActionIds.length === 0}
+                      onClick={() => void handleInstallAnalyzedLink()}
+                      className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-cyan-600/20 transition"
+                    >
+                      {installingLink ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      Confirmar e Instalar ({selectedActionIds.length})
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Results Grid */}
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">

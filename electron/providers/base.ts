@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,22 +56,90 @@ export function makeEvent(
   };
 }
 
+/**
+ * Resolves npm/pnpm `.cmd` shims on Windows directly to their underlying `.exe`
+ * or `node <script.js>` entrypoint so we bypass `cmd.exe` (which enforces an
+ * 8,191-character command line limit and mangles newlines/special characters).
+ */
+function resolveWindowsCmdShim(binPath: string): { command: string; prefixArgs: string[]; viaCmd: boolean } {
+  const isCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath);
+  if (!isCmd) {
+    return { command: binPath, prefixArgs: [], viaCmd: false };
+  }
+
+  try {
+    if (fs.existsSync(binPath)) {
+      const content = fs.readFileSync(binPath, 'utf-8');
+      const dir = path.dirname(binPath);
+
+      // Pattern 1: direct native .exe shim, e.g. "%dp0%\node_modules\...\claude.exe" %*
+      const exeMatch = content.match(/"(?:%dp0%|%~dp0)[\\/]?([^"]+\.exe)"\s+%\*/i);
+      if (exeMatch?.[1]) {
+        const exePath = path.resolve(dir, exeMatch[1]);
+        if (fs.existsSync(exePath)) {
+          return { command: exePath, prefixArgs: [], viaCmd: false };
+        }
+      }
+
+      // Pattern 2: node JS shim, e.g. "%_prog%" "%dp0%\node_modules\...\codex.js" %*
+      const jsMatch = content.match(
+        /(?:"%_prog%"|node(?:\.exe)?"?)\s+"(?:%dp0%|%~dp0)[\\/]?([^"]+\.(?:js|cjs|mjs))"\s+%\*/i
+      );
+      if (jsMatch?.[1]) {
+        const scriptPath = path.resolve(dir, jsMatch[1]);
+        if (fs.existsSync(scriptPath)) {
+          const localNode = path.join(dir, 'node.exe');
+          const nodeCmd = fs.existsSync(localNode) ? localNode : 'node';
+          return { command: nodeCmd, prefixArgs: [scriptPath], viaCmd: false };
+        }
+      }
+    }
+  } catch {
+    // Fall back to cmd.exe if reading/parsing shim fails
+  }
+
+  return { command: binPath, prefixArgs: [], viaCmd: true };
+}
+
+export function writeTempPromptFile(
+  prefix: string,
+  content: string
+): { filePath: string; cleanup: () => void } {
+  const fileName = `dopeyes-${prefix}-${crypto.randomUUID()}.txt`;
+  const filePath = path.join(os.tmpdir(), fileName);
+  fs.writeFileSync(filePath, content, 'utf-8');
+  let cleaned = false;
+  return {
+    filePath,
+    cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // ignore cleanup errors
+      }
+    },
+  };
+}
+
 export function runCommandCapture(
   cmd: string,
   args: string[],
   options?: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const isCmd = /\.(cmd|bat)$/i.test(cmd);
-    const child = isCmd
-      ? spawn('cmd.exe', ['/d', '/s', '/c', cmd, ...args], {
+    const resolved = resolveWindowsCmdShim(cmd);
+    const fullArgs = [...resolved.prefixArgs, ...args];
+    const child = resolved.viaCmd
+      ? spawn('cmd.exe', ['/d', '/s', '/c', resolved.command, ...fullArgs], {
           cwd: options?.cwd,
           env: { ...process.env, ...options?.env },
           windowsHide: true,
         })
       : execFile(
-          cmd,
-          args,
+          resolved.command,
+          fullArgs,
           {
             cwd: options?.cwd,
             timeout: options?.timeoutMs ?? 12000,
@@ -89,7 +158,7 @@ export function runCommandCapture(
           }
         );
 
-    if (isCmd) {
+    if (resolved.viaCmd) {
       let stdout = '';
       let stderr = '';
       const timer = setTimeout(() => {
@@ -182,16 +251,17 @@ export function spawnCliProcess(
   cwd?: string,
   env?: NodeJS.ProcessEnv
 ): ChildProcess {
-  const isCmd = /\.(cmd|bat)$/i.test(binPath);
-  if (isCmd) {
-    return spawn('cmd.exe', ['/d', '/s', '/c', binPath, ...args], {
+  const resolved = resolveWindowsCmdShim(binPath);
+  const fullArgs = [...resolved.prefixArgs, ...args];
+  if (resolved.viaCmd) {
+    return spawn('cmd.exe', ['/d', '/s', '/c', resolved.command, ...fullArgs], {
       cwd,
       env: { ...process.env, ...env },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   }
-  return spawn(binPath, args, {
+  return spawn(resolved.command, fullArgs, {
     cwd,
     env: { ...process.env, ...env },
     windowsHide: true,

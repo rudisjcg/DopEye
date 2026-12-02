@@ -93,6 +93,16 @@ const api: DopEyesAPI = {
     ipcRenderer.invoke('dopeyes:inspectGithubRepoInstall', fullName),
   easyInstallMarketplaceItem: (payload) =>
     ipcRenderer.invoke('dopeyes:easyInstallMarketplaceItem', payload),
+  analyzeMarketplaceUrl: (url) => ipcRenderer.invoke('dopeyes:analyzeMarketplaceUrl', url),
+  installAnalyzedLink: (payload) => ipcRenderer.invoke('dopeyes:installAnalyzedLink', payload),
+
+  // Blender MCP Live Tunnel
+  getBlenderStatus: () => ipcRenderer.invoke('dopeyes:getBlenderStatus'),
+  updateBlenderConfig: (partial) => ipcRenderer.invoke('dopeyes:updateBlenderConfig', partial),
+  testBlenderConnection: () => ipcRenderer.invoke('dopeyes:testBlenderConnection'),
+  syncBlenderMcpToClis: () => ipcRenderer.invoke('dopeyes:syncBlenderMcpToClis'),
+  executeBlenderPython: (code) => ipcRenderer.invoke('dopeyes:executeBlenderPython', code),
+  exportBlenderAddon: () => ipcRenderer.invoke('dopeyes:exportBlenderAddon'),
 
   // Streams
   onStreamEvent: (cb: (event: StreamEvent) => void) => {

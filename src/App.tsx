@@ -5,6 +5,7 @@ import type {
   AgentActivityEntry,
   AppBootstrapData,
   Artifact,
+  BlenderMcpStatus,
   BottomPanelTab,
   BrainLookupEvent,
   EffortLevel,
@@ -454,6 +455,27 @@ export function App() {
     setDockedModule(preset.right);
   };
 
+  const handleBlenderUpdated = (next: BlenderMcpStatus) => {
+    setData((prev) => (prev ? { ...prev, blender: next } : prev));
+  };
+
+  const handleToggleBlenderTunnel = async () => {
+    if (!data) return;
+    const nextEnabled = !data.blender.enabled;
+    const updated = await window.dopeyes.updateBlenderConfig({ enabled: nextEnabled });
+    handleBlenderUpdated(updated);
+    if (nextEnabled && !updated.connected) {
+      notify(
+        `Túnel Blender MCP activado (${updated.host}:${updated.port}), pero Blender no responde aún. Ábrelo en Conexiones & Auth para ver el addon.`,
+        'info'
+      );
+    } else if (nextEnabled && updated.connected) {
+      notify(`Túnel Blender MCP activo y conectado (${updated.scene?.objectCount ?? 0} objetos).`, 'success');
+    } else {
+      notify('Túnel Blender MCP desactivado.', 'info');
+    }
+  };
+
   if (!data) {
     return (
       <div className="h-screen w-screen bg-[#090b10] flex flex-col items-center justify-center gap-3 text-zinc-400">
@@ -476,10 +498,12 @@ export function App() {
             usage={data.usage}
             extensions={data.extensions}
             brain={data.brain}
+            blender={data.blender}
             workspaceDir={data.settings.workspaceDir}
             defaultCoordinator={data.settings.defaultCoordinator}
             onPickWorkspace={() => void handlePickWorkspace()}
             onGenerateBrain={handleGenerateBrain}
+            onToggleBlenderTunnel={handleToggleBlenderTunnel}
             onMissionCreatedOrUpdated={handleMissionCreatedOrUpdated}
             onMissionDeleted={handleMissionDeleted}
             onOpenConnections={() => setActiveModule('connections')}
@@ -599,8 +623,10 @@ export function App() {
             configs={data.configs}
             statuses={data.statuses}
             usage={data.usage}
+            blender={data.blender}
             encryptionAvailable={data.encryptionAvailable}
             onConfigUpdated={handleConfigUpdated}
+            onBlenderUpdated={handleBlenderUpdated}
             onUpdateUsageLimits={handleUpdateUsageLimits}
             onResetUsageLedger={handleResetUsageLedger}
             onRefreshStatuses={handleRefreshStatuses}

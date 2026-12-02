@@ -16,6 +16,7 @@ import {
   readSseStream,
   runCommandCapture,
   spawnCliProcess,
+  writeTempPromptFile,
   type EmitEventFn,
   type ProviderAdapter,
   type ProviderContext,
@@ -157,8 +158,23 @@ export const antigravityAdapter: ProviderAdapter = {
         ? `${req.systemPrompt}\n\n---\n\n${req.prompt}`
         : req.prompt;
 
+      // Avoid Windows command-line length limits (~8191 chars in cmd.exe / 32KB in CreateProcess)
+      // and newline truncation by writing large/multiline prompts to a temp file.
+      const shouldUsePromptFile = fullPrompt.length > 3500 || /[\r\n]/.test(fullPrompt);
+      const tempPrompt = shouldUsePromptFile ? writeTempPromptFile('agy-prompt', fullPrompt) : null;
+      const cliPromptArg = tempPrompt
+        ? `Read and follow all instructions in "${tempPrompt.filePath}" and respond directly.`
+        : fullPrompt;
+
       return await new Promise<ExecutionResult>((resolve, reject) => {
-        const child = spawnCliProcess(cliPath, ['-p', fullPrompt], req.workspaceDir || process.cwd());
+        let child;
+        try {
+          child = spawnCliProcess(cliPath, ['-p', cliPromptArg], req.workspaceDir || process.cwd());
+        } catch (spawnErr) {
+          tempPrompt?.cleanup();
+          reject(spawnErr);
+          return;
+        }
         let output = '';
         let stderr = '';
         let cancelled = false;
@@ -185,11 +201,13 @@ export const antigravityAdapter: ProviderAdapter = {
         });
 
         child.on('error', (err) => {
+          tempPrompt?.cleanup();
           ctx.unregisterCancel(runId);
           reject(err);
         });
 
         child.on('close', (code) => {
+          tempPrompt?.cleanup();
           ctx.unregisterCancel(runId);
           if (cancelled) {
             reject(new Error('Ejecución cancelada por el usuario.'));

@@ -13,6 +13,7 @@ import {
   readSseStream,
   runCommandCapture,
   spawnCliProcess,
+  writeTempPromptFile,
   type EmitEventFn,
   type ProviderAdapter,
   type ProviderContext,
@@ -205,12 +206,25 @@ export const claudeAdapter: ProviderAdapter = {
       if (effort) {
         args.push('--effort', effort);
       }
-      if (req.systemPrompt) {
-        args.push('--append-system-prompt', req.systemPrompt);
+      if (req.mcpConfigPath) {
+        args.push('--mcp-config', req.mcpConfigPath);
+      }
+      const tempSystemPrompt = req.systemPrompt
+        ? writeTempPromptFile('claude-sys', req.systemPrompt)
+        : null;
+      if (tempSystemPrompt) {
+        args.push('--append-system-prompt-file', tempSystemPrompt.filePath);
       }
 
       return await new Promise<ExecutionResult>((resolve, reject) => {
-        const child = spawnCliProcess(cliPath, args, req.workspaceDir || process.cwd());
+        let child;
+        try {
+          child = spawnCliProcess(cliPath, args, req.workspaceDir || process.cwd());
+        } catch (spawnErr) {
+          tempSystemPrompt?.cleanup();
+          reject(spawnErr);
+          return;
+        }
         let output = '';
         let stderr = '';
         let lineBuffer = '';
@@ -226,6 +240,9 @@ export const claudeAdapter: ProviderAdapter = {
           }
         });
 
+        child.stdin?.on('error', () => {
+          // Ignore EPIPE if process exits before consuming stdin
+        });
         child.stdin?.write(req.prompt);
         child.stdin?.end();
 
@@ -296,11 +313,13 @@ export const claudeAdapter: ProviderAdapter = {
         });
 
         child.on('error', (err) => {
+          tempSystemPrompt?.cleanup();
           ctx.unregisterCancel(runId);
           reject(err);
         });
 
         child.on('close', (code) => {
+          tempSystemPrompt?.cleanup();
           ctx.unregisterCancel(runId);
           if (lineBuffer.trim()) processLine(lineBuffer);
           if (cancelled) {

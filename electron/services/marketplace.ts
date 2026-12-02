@@ -1,10 +1,33 @@
+import path from 'node:path';
 import type {
+  MarketplaceInstallAction,
   MarketplaceItem,
+  MarketplaceLinkAnalysis,
   MarketplaceSearchResult,
   MarketplaceSource,
 } from '@shared/types';
 
 const CURATED_CATALOG: MarketplaceItem[] = [
+  // Blender MCP Official Ecosystem
+  {
+    id: 'claude-mcp-blender',
+    name: 'Blender MCP (Edición 3D en Vivo)',
+    fullName: 'ahujasid/blender-mcp',
+    description:
+      'Conecta tus agentes IA (Claude, Codex, Antigravity) directamente con Blender mediante túnel MCP + socket local (puerto 9876) para modelar, editar escenas, materiales e iluminación en vivo.',
+    source: 'claude',
+    kind: 'mcp',
+    url: 'https://github.com/ahujasid/blender-mcp',
+    stars: 14500,
+    license: 'MIT',
+    language: 'Python',
+    safetyLevel: 'safe',
+    safetyNotes: ['Licencia MIT verificada', 'Proyecto líder open-source de Blender MCP (+14k ⭐)'],
+    installCommands: ['claude mcp add -s user blender -- uvx blender-mcp', 'uvx blender-mcp'],
+    skillInstruction:
+      'Cuando edites escenas 3D en Blender, consulta primero `get_scene_info` y ejecuta scripts `bpy` limpios e idempotentes a través del túnel Blender MCP.',
+    tags: ['blender', '3d', 'mcp', 'bpy', 'modeling', 'claude', 'codex'],
+  },
   // Claude / Anthropic MCP & Skills Ecosystem
   {
     id: 'claude-mcp-context7',
@@ -181,7 +204,181 @@ const DANGEROUS_PATTERNS: Array<{ rx: RegExp; reason: string }> = [
 ];
 
 const SAFE_INSTALL_LINE_RX =
-  /^(?:npm\s+(?:install|i)\b|pnpm\s+(?:add|install|i)\b|npx\s+|yarn\s+add\b|claude\s+(?:mcp|plugin)\s+|codex\s+|pip\s+install\b|uv\s+(?:pip|tool)\s+install\b|git\s+clone\s+https:\/\/github\.com\/)/i;
+  /^(?:npm\s+(?:install|i)\b|pnpm\s+(?:add|install|i)\b|npx\s+|yarn\s+add\b|claude\s+(?:mcp|plugin)\s+|codex\s+|pip\s+install\b|uvx\s+|uv\s+(?:pip|tool)\s+install\b|git\s+clone\s+https:\/\/github\.com\/)/i;
+
+function normalizeInputUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^(?:www\.)?(?:github\.com|raw\.githubusercontent\.com|npmjs\.com|pypi\.org)\//i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return null;
+}
+
+function extractMcpConfigFromText(text: string): {
+  serverName: string;
+  command: string;
+  args: string[];
+  envKeys: string[];
+} | undefined {
+  // 1. Look for JSON code blocks containing "mcpServers"
+  const jsonBlocks = text.match(/```(?:json|jsonc)?\s*([\s\S]*?)```/gi) ?? [];
+  for (const rawBlock of jsonBlocks) {
+    const inner = rawBlock.replace(/^```(?:json|jsonc)?/i, '').replace(/```$/, '').trim();
+    if (!inner.includes('mcpServers')) continue;
+    try {
+      const cleaned = inner.replace(/,\s*([}\]])/g, '$1');
+      const parsed = JSON.parse(cleaned) as {
+        mcpServers?: Record<
+          string,
+          { command?: string; args?: unknown[]; env?: Record<string, unknown> }
+        >;
+      };
+      if (parsed.mcpServers && typeof parsed.mcpServers === 'object') {
+        const entries = Object.entries(parsed.mcpServers);
+        if (entries.length > 0) {
+          const [serverName, cfg] = entries[0];
+          if (cfg?.command) {
+            return {
+              serverName,
+              command: String(cfg.command),
+              args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+              envKeys: cfg.env && typeof cfg.env === 'object' ? Object.keys(cfg.env) : [],
+            };
+          }
+        }
+      }
+    } catch {
+      // ignore non-strict JSON snippet
+    }
+  }
+
+  // 2. Fallback: look for `claude mcp add <name> ... -- <cmd> <args...>`
+  const claudeAdd = text.match(/claude\s+mcp\s+add(?:\s+-[seH]\s+\S+)*\s+([a-zA-Z0-9_-]+)\s+--\s+([^\r\n]+)/i);
+  if (claudeAdd?.[1] && claudeAdd?.[2]) {
+    const parts = claudeAdd[2].trim().split(/\s+/);
+    if (parts.length > 0) {
+      return {
+        serverName: claudeAdd[1],
+        command: parts[0],
+        args: parts.slice(1),
+        envKeys: [],
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function detectRuntimes(text: string, commands: string[], language?: string): string[] {
+  const joined = `${text}\n${commands.join('\n')}\n${language || ''}`;
+  const runtimes = new Set<string>();
+  if (/\bnpx\b|\bnpm\b|\bpnpm\b|node\.js|typescript|javascript/i.test(joined)) runtimes.add('Node.js / npx');
+  if (/\buvx\b|\buv\s+(?:pip|tool|run)/i.test(joined)) runtimes.add('uv / uvx');
+  if (/\bpip\s+install\b|pyproject\.toml|python/i.test(joined)) runtimes.add('Python');
+  if (/\bbl_info\b|import\s+bpy|blender-mcp|blender/i.test(joined)) runtimes.add('Blender');
+  if (/\bdocker\s+run\b/i.test(joined)) runtimes.add('Docker');
+  if (/\bgit\s+clone\b/i.test(joined)) runtimes.add('Git');
+  return Array.from(runtimes);
+}
+
+function detectEnvVars(text: string, mcpEnvKeys: string[] = []): string[] {
+  const vars = new Set<string>(mcpEnvKeys);
+  const envRx = /\b([A-Z][A-Z0-9_]{2,}(?:API_KEY|TOKEN|SECRET|HOST|PORT|URL|PASSWORD|KEY))\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = envRx.exec(text)) !== null) {
+    if (m[1] && m[1].length <= 42) vars.add(m[1]);
+    if (vars.size >= 8) break;
+  }
+  return Array.from(vars);
+}
+
+function buildInstallPlan(params: {
+  item: MarketplaceItem;
+  detectedKind: MarketplaceLinkAnalysis['detectedKind'];
+  detectedMcpConfig?: MarketplaceLinkAnalysis['detectedMcpConfig'];
+  installCommands: string[];
+  skillInstruction: string;
+}): MarketplaceInstallAction[] {
+  const actions: MarketplaceInstallAction[] = [];
+
+  // 1. DopEyes Extension Registration
+  if (params.detectedKind === 'skill') {
+    actions.push({
+      id: 'act-dopeyes-skill',
+      type: 'dopeyes_skill',
+      title: `Instalar Skill "${params.item.name}" en DopEyes`,
+      target: 'DopEyes → Skills (Prompt Booster)',
+      detail: `Guarda y activa las instrucciones extraídas (${params.skillInstruction.slice(0, 110)}${params.skillInstruction.length > 110 ? '…' : ''}) para inyectarlas en tus agentes.`,
+      enabledByDefault: true,
+    });
+  } else {
+    actions.push({
+      id: 'act-dopeyes-plugin',
+      type: 'dopeyes_plugin',
+      title: `Registrar ${params.detectedKind === 'mcp' ? 'Plugin MCP' : params.detectedKind === 'blender_addon' ? 'Addon Blender' : 'Plugin'} "${params.item.name}" en DopEyes`,
+      target: 'DopEyes → Plugins & Addons',
+      detail: `Registra el manifiesto y prompt hook en DopEyes para que el orquestador y tus agentes conozcan cómo usar ${params.item.fullName}.`,
+      enabledByDefault: true,
+    });
+  }
+
+  // 2. MCP Server registration in Claude / Codex CLI
+  if (params.detectedMcpConfig) {
+    const { serverName, command, args } = params.detectedMcpConfig;
+    const claudeCmd = `claude mcp add -s user ${serverName} -- ${command} ${args.join(' ')}`.trim();
+    const codexCmd = `codex mcp add ${serverName} -- ${command} ${args.join(' ')}`.trim();
+    actions.push({
+      id: 'act-mcp-claude',
+      type: 'mcp_server',
+      title: `Registrar servidor MCP "${serverName}" en Claude Code CLI`,
+      target: 'Claude CLI (~/.claude.json)',
+      detail: `Añade el túnel MCP "${serverName}" para que Claude use sus herramientas directamente.`,
+      command: claudeCmd,
+      enabledByDefault: params.item.safetyLevel !== 'caution',
+    });
+    actions.push({
+      id: 'act-mcp-codex',
+      type: 'mcp_server',
+      title: `Registrar servidor MCP "${serverName}" en Codex CLI`,
+      target: 'Codex CLI (~/.codex/config.toml)',
+      detail: `Añade el túnel MCP "${serverName}" para que Codex use sus herramientas directamente.`,
+      command: codexCmd,
+      enabledByDefault: false,
+    });
+  }
+
+  // 3. Blender Addon hint
+  if (params.detectedKind === 'blender_addon') {
+    actions.push({
+      id: 'act-blender-addon',
+      type: 'blender_addon',
+      title: 'Addon de Blender detectado (bl_info / bpy)',
+      target: 'Blender → Preferences → Add-ons',
+      detail: `Este repositorio incluye un addon de Blender. Puedes clonar o descargar el .py y activar el Túnel Blender MCP en "Conexiones & Auth".`,
+      enabledByDefault: false,
+    });
+  }
+
+  // 4. Safe CLI commands discovered in README / package
+  const seenCmds = new Set(actions.map((a) => a.command).filter(Boolean));
+  params.installCommands.slice(0, 3).forEach((cmd, idx) => {
+    if (seenCmds.has(cmd)) return;
+    seenCmds.add(cmd);
+    actions.push({
+      id: `act-cli-${idx}`,
+      type: 'cli_command',
+      title: `Ejecutar comando de instalación en Terminal`,
+      target: 'Terminal local (PowerShell)',
+      detail: `Se ejecutará en tu carpeta de trabajo actual: ${cmd}`,
+      command: cmd,
+      enabledByDefault: false,
+    });
+  });
+
+  return actions;
+}
 
 function analyzeReadme(readmeText: string, repoMeta?: { stars?: number; license?: string; archived?: boolean }) {
   const safetyNotes: string[] = [];
@@ -255,6 +452,19 @@ export class MarketplaceService {
     const q = payload.query.trim();
     const ql = q.toLowerCase();
     const source = payload.source;
+
+    // 0. If the user pasted a URL/link in the search box, analyze it directly!
+    const detectedUrl = normalizeInputUrl(q);
+    if (detectedUrl) {
+      const linkAnalysis = await this.analyzeUrl(detectedUrl);
+      return {
+        query: q,
+        source,
+        items: [linkAnalysis.item],
+        githubFallbackUsed: false,
+        linkAnalysis,
+      };
+    }
 
     // 1. Search curated Claude / ChatGPT catalogs
     const curatedMatches = CURATED_CATALOG.filter((item) => {
@@ -450,6 +660,529 @@ export class MarketplaceService {
     return {
       ...analysis,
       skillInstruction,
+    };
+  }
+
+  public async analyzeUrl(rawUrl: string): Promise<MarketplaceLinkAnalysis> {
+    const normalized = normalizeInputUrl(rawUrl);
+    if (!normalized) {
+      throw new Error('Link inválido. Pega una URL válida (GitHub, npm, PyPI, raw SKILL.md o web).');
+    }
+
+    const parsedUrl = new URL(normalized);
+    const host = parsedUrl.hostname.toLowerCase().replace(/^www\./, '');
+    const pathParts = parsedUrl.pathname.split('/').filter(Boolean);
+    const ghHeaders = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'DopEyes-Desktop-App',
+    };
+
+    // Case 1: GitHub repository / subfolder / file URL
+    if (host === 'github.com' && pathParts.length >= 2) {
+      const owner = pathParts[0];
+      const repoName = pathParts[1].replace(/\.git$/i, '');
+      const fullName = `${owner}/${repoName}`;
+      const isFileOrTree = pathParts[2] === 'blob' || pathParts[2] === 'tree';
+      const subBranch = isFileOrTree ? pathParts[3] : undefined;
+      const subPath = isFileOrTree ? pathParts.slice(4).join('/') : '';
+
+      let stars = 0;
+      let license: string | undefined;
+      let archived = false;
+      let description = '';
+      let language: string | undefined;
+      let topics: string[] = [];
+      let updatedAt: string | undefined;
+      let defaultBranch = subBranch || 'main';
+
+      try {
+        const metaRes = await fetch(`https://api.github.com/repos/${fullName}`, {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(10000),
+        });
+        if (metaRes.ok) {
+          const meta = (await metaRes.json()) as {
+            stargazers_count?: number;
+            license?: { spdx_id?: string };
+            archived?: boolean;
+            description?: string;
+            language?: string;
+            topics?: string[];
+            pushed_at?: string;
+            default_branch?: string;
+          };
+          stars = meta.stargazers_count ?? 0;
+          license =
+            meta.license?.spdx_id && meta.license.spdx_id !== 'NOASSERTION'
+              ? meta.license.spdx_id
+              : undefined;
+          archived = Boolean(meta.archived);
+          description = meta.description ?? '';
+          language = meta.language ?? undefined;
+          topics = Array.isArray(meta.topics) ? meta.topics : [];
+          updatedAt = meta.pushed_at;
+          if (!subBranch && meta.default_branch) defaultBranch = meta.default_branch;
+        }
+      } catch {
+        // continue with README/raw inspection
+      }
+
+      // Inspect root files list (1 lightweight call)
+      const filesDetected: string[] = [];
+      try {
+        const contentsRes = await fetch(`https://api.github.com/repos/${fullName}/contents`, {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(8000),
+        });
+        if (contentsRes.ok) {
+          const entries = (await contentsRes.json()) as Array<{ name?: string; type?: string }>;
+          if (Array.isArray(entries)) {
+            for (const entry of entries) {
+              if (entry.name) filesDetected.push(entry.name);
+            }
+          }
+        }
+      } catch {
+        // optional
+      }
+
+      // Fetch README
+      let readmeText = '';
+      try {
+        const readmeRes = await fetch(`https://api.github.com/repos/${fullName}/readme`, {
+          headers: { Accept: 'application/vnd.github.raw+json', 'User-Agent': 'DopEyes-Desktop-App' },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (readmeRes.ok) readmeText = await readmeRes.text();
+      } catch {
+        // optional
+      }
+
+      // Fetch target file or SKILL.md if present
+      let skillMd = '';
+      let targetFileContent = '';
+      if (pathParts[2] === 'blob' && subPath) {
+        try {
+          const rawFileUrl = `https://raw.githubusercontent.com/${fullName}/${defaultBranch}/${subPath}`;
+          const fRes = await fetch(rawFileUrl, { signal: AbortSignal.timeout(8000) });
+          if (fRes.ok) {
+            targetFileContent = (await fRes.text()).slice(0, 12000);
+            if (!filesDetected.includes(subPath)) filesDetected.unshift(subPath);
+            if (/skill\.md$/i.test(subPath)) skillMd = targetFileContent.slice(0, 1800);
+          }
+        } catch {
+          // optional
+        }
+      } else if (pathParts[2] === 'tree' && subPath) {
+        try {
+          const rawSkillUrl = `https://raw.githubusercontent.com/${fullName}/${defaultBranch}/${subPath}/SKILL.md`;
+          const sRes = await fetch(rawSkillUrl, { signal: AbortSignal.timeout(7000) });
+          if (sRes.ok) {
+            skillMd = (await sRes.text()).slice(0, 1800);
+            filesDetected.unshift(`${subPath}/SKILL.md`);
+          }
+        } catch {
+          // optional
+        }
+      }
+
+      if (!skillMd && filesDetected.some((f) => /^skill\.md$/i.test(f))) {
+        try {
+          const skillRes = await fetch(`https://api.github.com/repos/${fullName}/contents/SKILL.md`, {
+            headers: { Accept: 'application/vnd.github.raw+json', 'User-Agent': 'DopEyes-Desktop-App' },
+            signal: AbortSignal.timeout(7000),
+          });
+          if (skillRes.ok) skillMd = (await skillRes.text()).slice(0, 1800);
+        } catch {
+          // optional
+        }
+      }
+
+      // Inspect package.json if present for npm package name / MCP SDK
+      let pkgName: string | undefined;
+      let pkgHasMcp = false;
+      if (filesDetected.includes('package.json')) {
+        try {
+          const pkgRes = await fetch(`https://api.github.com/repos/${fullName}/contents/package.json`, {
+            headers: { Accept: 'application/vnd.github.raw+json', 'User-Agent': 'DopEyes-Desktop-App' },
+            signal: AbortSignal.timeout(7000),
+          });
+          if (pkgRes.ok) {
+            const pkgRaw = await pkgRes.text();
+            const pkg = JSON.parse(pkgRaw) as {
+              name?: string;
+              dependencies?: Record<string, string>;
+              devDependencies?: Record<string, string>;
+            };
+            pkgName = pkg.name;
+            const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+            pkgHasMcp = Object.keys(deps).some((k) => /modelcontextprotocol|fastmcp|mcp/i.test(k));
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const combinedText = `${description}\n${readmeText}\n${targetFileContent}`;
+      const readmeAnalysis = analyzeReadme(combinedText, { stars, license, archived });
+      let detectedMcpConfig = extractMcpConfigFromText(combinedText);
+
+      const isBlenderAddon =
+        /bl_info\s*=|blender-mcp|bpy\.types/i.test(combinedText) ||
+        filesDetected.some((f) => /addon\.py$/i.test(f));
+      const isMcp =
+        Boolean(detectedMcpConfig) ||
+        pkgHasMcp ||
+        /mcp|model-context-protocol|fastmcp/i.test(`${repoName} ${description} ${topics.join(' ')}`);
+      const isSkill =
+        Boolean(skillMd) ||
+        /skill\.md$/i.test(subPath) ||
+        topics.some((t) => /claude-skill|agent-skill|skills/i.test(t));
+
+      // Infer MCP config if repo is MCP with npm/uvx package but had no JSON snippet
+      if (isMcp && !detectedMcpConfig) {
+        const cleanServerName = repoName.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+        if (pkgName) {
+          detectedMcpConfig = {
+            serverName: cleanServerName,
+            command: 'npx',
+            args: ['-y', pkgName],
+            envKeys: [],
+          };
+        } else if (filesDetected.includes('pyproject.toml')) {
+          detectedMcpConfig = {
+            serverName: cleanServerName,
+            command: 'uvx',
+            args: [repoName],
+            envKeys: [],
+          };
+        }
+      }
+
+      const detectedKind: MarketplaceLinkAnalysis['detectedKind'] = isMcp
+        ? 'mcp'
+        : isSkill
+          ? 'skill'
+          : isBlenderAddon
+            ? 'blender_addon'
+            : 'plugin';
+
+      const skillInstruction =
+        skillMd ||
+        `Usa las capacidades y convenciones de ${fullName}${description ? `: ${description}` : ''}. Guía extraída:\n${readmeAnalysis.readmeExcerpt.slice(0, 650)}`;
+
+      const item: MarketplaceItem = {
+        id: `link-gh-${fullName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`,
+        name: subPath ? `${repoName} (${path.basename(subPath)})` : repoName,
+        fullName,
+        description: description || `Repositorio GitHub analizado (${fullName})`,
+        source: 'github',
+        kind: detectedKind === 'skill' ? 'skill' : detectedKind === 'mcp' ? 'mcp' : 'plugin',
+        url: normalized,
+        stars,
+        license,
+        language,
+        updatedAt,
+        safetyLevel: readmeAnalysis.safetyLevel,
+        safetyNotes: readmeAnalysis.safetyNotes,
+        installCommands: readmeAnalysis.installCommands,
+        skillInstruction,
+        readmeExcerpt: readmeAnalysis.readmeExcerpt,
+        tags: Array.from(
+          new Set([
+            ...topics.slice(0, 4),
+            detectedKind,
+            ...(isBlenderAddon ? ['blender'] : []),
+          ])
+        ).slice(0, 6),
+      };
+
+      const whatWillInstall = buildInstallPlan({
+        item,
+        detectedKind,
+        detectedMcpConfig,
+        installCommands: readmeAnalysis.installCommands,
+        skillInstruction,
+      });
+
+      const kindLabel =
+        detectedKind === 'mcp'
+          ? 'Servidor MCP (herramientas para agentes)'
+          : detectedKind === 'skill'
+            ? 'Skill / Prompt Booster (SKILL.md)'
+            : detectedKind === 'blender_addon'
+              ? 'Addon de Blender (Python bpy)'
+              : 'Plugin / Librería';
+
+      return {
+        url: normalized,
+        urlType: isFileOrTree ? 'github_file' : 'github_repo',
+        item,
+        detectedKind,
+        summary: `Detectado: ${kindLabel} desde GitHub (${fullName})${stars ? ` · ${stars.toLocaleString()} ⭐` : ''}${license ? ` · ${license}` : ''}.`,
+        whatWillInstall,
+        detectedMcpConfig,
+        requiredRuntimes: detectRuntimes(combinedText, readmeAnalysis.installCommands, language),
+        requiredEnvVars: detectEnvVars(combinedText, detectedMcpConfig?.envKeys),
+        filesDetected: filesDetected.slice(0, 12),
+        readmeExcerpt: readmeAnalysis.readmeExcerpt,
+      };
+    }
+
+    // Case 2: npm package URL (https://www.npmjs.com/package/<pkg>)
+    if (host === 'npmjs.com' && pathParts[0] === 'package' && pathParts.length >= 2) {
+      const pkgName = decodeURIComponent(
+        pathParts[1].startsWith('@') && pathParts[2] ? `${pathParts[1]}/${pathParts[2]}` : pathParts[1]
+      );
+      const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(pkgName)}`, {
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) {
+        throw new Error(`No se encontró el paquete npm "${pkgName}" (${res.status}).`);
+      }
+      const meta = (await res.json()) as {
+        name?: string;
+        description?: string;
+        license?: string;
+        readme?: string;
+        keywords?: string[];
+        'dist-tags'?: { latest?: string };
+      };
+      const readmeText = meta.readme || '';
+      const readmeAnalysis = analyzeReadme(readmeText, {
+        stars: 100,
+        license: typeof meta.license === 'string' ? meta.license : undefined,
+      });
+      const isMcp = /mcp|model-context-protocol/i.test(
+        `${pkgName} ${meta.description ?? ''} ${(meta.keywords ?? []).join(' ')}`
+      );
+      const serverName = pkgName.replace(/^@[^/]+\//, '').replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+      const detectedMcpConfig =
+        extractMcpConfigFromText(readmeText) ??
+        (isMcp
+          ? { serverName, command: 'npx', args: ['-y', pkgName], envKeys: [] }
+          : undefined);
+      const installCommands = Array.from(
+        new Set([
+          ...(isMcp ? [`npx -y ${pkgName}`] : [`npm install ${pkgName}`]),
+          ...readmeAnalysis.installCommands,
+        ])
+      ).slice(0, 4);
+
+      const skillInstruction = `Paquete npm ${pkgName}: ${meta.description || 'Herramienta Node.js'}.`;
+      const item: MarketplaceItem = {
+        id: `link-npm-${pkgName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`,
+        name: pkgName,
+        fullName: `npm:${pkgName}`,
+        description: meta.description || `Paquete npm ${pkgName}`,
+        source: 'claude',
+        kind: isMcp ? 'mcp' : 'plugin',
+        url: normalized,
+        stars: 0,
+        license: typeof meta.license === 'string' ? meta.license : undefined,
+        language: 'JavaScript / TypeScript',
+        safetyLevel: readmeAnalysis.safetyLevel,
+        safetyNotes: [
+          `Versión npm: ${meta['dist-tags']?.latest || 'latest'}`,
+          ...readmeAnalysis.safetyNotes,
+        ],
+        installCommands,
+        skillInstruction,
+        readmeExcerpt: readmeAnalysis.readmeExcerpt,
+        tags: (meta.keywords ?? []).slice(0, 5),
+      };
+
+      return {
+        url: normalized,
+        urlType: 'npm_package',
+        item,
+        detectedKind: isMcp ? 'mcp' : 'plugin',
+        summary: `Paquete npm "${pkgName}" (${meta['dist-tags']?.latest || 'latest'}) · ${isMcp ? 'Servidor MCP' : 'Paquete / Plugin Node.js'}.`,
+        whatWillInstall: buildInstallPlan({
+          item,
+          detectedKind: isMcp ? 'mcp' : 'plugin',
+          detectedMcpConfig,
+          installCommands,
+          skillInstruction,
+        }),
+        detectedMcpConfig,
+        requiredRuntimes: detectRuntimes(readmeText, installCommands, 'Node.js'),
+        requiredEnvVars: detectEnvVars(readmeText, detectedMcpConfig?.envKeys),
+        filesDetected: ['package.json (npm registry)'],
+        readmeExcerpt: readmeAnalysis.readmeExcerpt,
+      };
+    }
+
+    // Case 3: PyPI package URL (https://pypi.org/project/<pkg>/)
+    if (host === 'pypi.org' && pathParts[0] === 'project' && pathParts[1]) {
+      const pkgName = decodeURIComponent(pathParts[1]);
+      const res = await fetch(`https://pypi.org/pypi/${encodeURIComponent(pkgName)}/json`, {
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) {
+        throw new Error(`No se encontró el paquete PyPI "${pkgName}" (${res.status}).`);
+      }
+      const json = (await res.json()) as {
+        info?: {
+          name?: string;
+          version?: string;
+          summary?: string;
+          license?: string;
+          description?: string;
+          keywords?: string;
+        };
+      };
+      const info = json.info ?? {};
+      const readmeText = info.description || '';
+      const readmeAnalysis = analyzeReadme(readmeText, {
+        stars: 100,
+        license: info.license && info.license.length < 40 ? info.license : undefined,
+      });
+      const isMcp = /mcp|fastmcp|model-context/i.test(
+        `${pkgName} ${info.summary ?? ''} ${info.keywords ?? ''}`
+      );
+      const serverName = pkgName.replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+      const detectedMcpConfig =
+        extractMcpConfigFromText(readmeText) ??
+        (isMcp ? { serverName, command: 'uvx', args: [pkgName], envKeys: [] } : undefined);
+      const installCommands = Array.from(
+        new Set([
+          ...(isMcp ? [`uvx ${pkgName}`] : [`pip install ${pkgName}`]),
+          ...readmeAnalysis.installCommands,
+        ])
+      ).slice(0, 4);
+
+      const skillInstruction = `Paquete Python ${pkgName}: ${info.summary || 'Herramienta Python'}.`;
+      const item: MarketplaceItem = {
+        id: `link-pypi-${pkgName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`,
+        name: info.name || pkgName,
+        fullName: `pypi:${pkgName}`,
+        description: info.summary || `Paquete Python ${pkgName}`,
+        source: 'claude',
+        kind: isMcp ? 'mcp' : 'plugin',
+        url: normalized,
+        stars: 0,
+        license: info.license && info.license.length < 40 ? info.license : undefined,
+        language: 'Python',
+        safetyLevel: readmeAnalysis.safetyLevel,
+        safetyNotes: [`Versión PyPI: ${info.version || 'latest'}`, ...readmeAnalysis.safetyNotes],
+        installCommands,
+        skillInstruction,
+        readmeExcerpt: readmeAnalysis.readmeExcerpt,
+        tags: ['python', ...(isMcp ? ['mcp', 'uvx'] : ['pip'])],
+      };
+
+      return {
+        url: normalized,
+        urlType: 'pypi_package',
+        item,
+        detectedKind: isMcp ? 'mcp' : 'plugin',
+        summary: `Paquete PyPI "${info.name || pkgName}" (v${info.version || '?'}) · ${isMcp ? 'Servidor MCP Python (uvx)' : 'Paquete Python'}.`,
+        whatWillInstall: buildInstallPlan({
+          item,
+          detectedKind: isMcp ? 'mcp' : 'plugin',
+          detectedMcpConfig,
+          installCommands,
+          skillInstruction,
+        }),
+        detectedMcpConfig,
+        requiredRuntimes: detectRuntimes(readmeText, installCommands, 'Python'),
+        requiredEnvVars: detectEnvVars(readmeText, detectedMcpConfig?.envKeys),
+        filesDetected: ['PyPI metadata'],
+        readmeExcerpt: readmeAnalysis.readmeExcerpt,
+      };
+    }
+
+    // Case 4: Direct raw file or generic documentation webpage
+    const res = await fetch(normalized, {
+      headers: { 'User-Agent': 'DopEyes-Desktop-App' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      throw new Error(`No se pudo descargar el enlace (HTTP ${res.status}).`);
+    }
+    const contentType = res.headers.get('content-type') || '';
+    const rawBody = (await res.text()).slice(0, 60000);
+    const isHtml = /text\/html/i.test(contentType) || /^\s*<!doctype html|<html/i.test(rawBody);
+    const fileName = pathParts[pathParts.length - 1] || host;
+
+    let title = fileName;
+    let description = '';
+    let textForAnalysis = rawBody;
+
+    if (isHtml) {
+      const titleMatch = rawBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const descMatch = rawBody.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
+      if (titleMatch?.[1]) title = titleMatch[1].replace(/\s+/g, ' ').trim();
+      if (descMatch?.[1]) description = descMatch[1].trim();
+      textForAnalysis = rawBody
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, '\n');
+    } else if (/\.json$/i.test(fileName) || /application\/json/i.test(contentType)) {
+      try {
+        const parsed = JSON.parse(rawBody) as { name?: string; description?: string };
+        if (parsed.name) title = parsed.name;
+        if (parsed.description) description = parsed.description;
+      } catch {
+        // ignore
+      }
+    }
+
+    const analysis = analyzeReadme(textForAnalysis, { stars: 50 });
+    const detectedMcpConfig = extractMcpConfigFromText(rawBody);
+    const isBlenderAddon = /bl_info\s*=|import\s+bpy/i.test(rawBody);
+    const isSkillFile = !isHtml && (/\.md$/i.test(fileName) || /^---[\s\S]+name:/m.test(rawBody));
+    const detectedKind: MarketplaceLinkAnalysis['detectedKind'] = detectedMcpConfig
+      ? 'mcp'
+      : isBlenderAddon
+        ? 'blender_addon'
+        : isSkillFile
+          ? 'skill'
+          : 'plugin';
+
+    const skillInstruction = isSkillFile
+      ? rawBody.slice(0, 1800)
+      : `Recurso analizado desde ${normalized}${description ? `: ${description}` : ''}.\n${analysis.readmeExcerpt.slice(0, 600)}`;
+
+    const item: MarketplaceItem = {
+      id: `link-web-${Buffer.from(normalized).toString('base64url').slice(0, 14)}`,
+      name: title.slice(0, 64),
+      fullName: `${host}/${pathParts.slice(0, 2).join('/')}`,
+      description: description || `Recurso externo analizado desde ${host}`,
+      source: 'github',
+      kind: detectedKind === 'skill' ? 'skill' : detectedKind === 'mcp' ? 'mcp' : 'plugin',
+      url: normalized,
+      stars: 0,
+      safetyLevel: analysis.safetyLevel === 'safe' ? 'review' : analysis.safetyLevel,
+      safetyNotes: [
+        `Origen externo: ${host}`,
+        ...analysis.safetyNotes.filter((n) => !/Pocas estrellas/i.test(n)),
+      ],
+      installCommands: analysis.installCommands,
+      skillInstruction,
+      readmeExcerpt: analysis.readmeExcerpt,
+      tags: [detectedKind, host.split('.')[0]],
+    };
+
+    return {
+      url: normalized,
+      urlType: isHtml ? 'webpage' : 'raw_file',
+      item,
+      detectedKind,
+      summary: `Recurso analizado desde ${host} (${detectedKind.toUpperCase()}). Revisa los elementos que se instalarán antes de confirmar.`,
+      whatWillInstall: buildInstallPlan({
+        item,
+        detectedKind,
+        detectedMcpConfig,
+        installCommands: analysis.installCommands,
+        skillInstruction,
+      }),
+      detectedMcpConfig,
+      requiredRuntimes: detectRuntimes(textForAnalysis, analysis.installCommands),
+      requiredEnvVars: detectEnvVars(textForAnalysis, detectedMcpConfig?.envKeys),
+      filesDetected: [fileName],
+      readmeExcerpt: analysis.readmeExcerpt,
     };
   }
 }
