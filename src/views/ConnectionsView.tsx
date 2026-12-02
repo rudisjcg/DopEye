@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type {
   AuthMode,
+  BlenderMcpStatus,
   EffortLevel,
   ProviderConfig,
   ProviderId,
@@ -26,13 +27,16 @@ import { ProviderIcon } from '../components/ProviderBadge';
 import { ModelSelector } from '../components/ModelSelector';
 import { EffortSelector } from '../components/EffortSelector';
 import { UsageCardDetailed } from '../components/UsagePanel';
+import { BlenderMcpCard } from '../components/BlenderMcpCard';
 
 interface ConnectionsViewProps {
   configs: Record<ProviderId, ProviderConfig>;
   statuses: Record<ProviderId, ProviderStatus>;
   usage: Record<ProviderId, ProviderUsageSummary>;
+  blender: BlenderMcpStatus;
   encryptionAvailable: boolean;
   onConfigUpdated: (id: ProviderId, config: ProviderConfig, status: ProviderStatus) => void;
+  onBlenderUpdated: (next: BlenderMcpStatus) => void;
   onUpdateUsageLimits: (payload: UsageLimitsUpdate) => Promise<void>;
   onResetUsageLedger: (provider: ProviderId) => Promise<void>;
   onRefreshStatuses: (id?: ProviderId) => Promise<void>;
@@ -43,8 +47,10 @@ export function ConnectionsView({
   configs,
   statuses,
   usage,
+  blender,
   encryptionAvailable,
   onConfigUpdated,
+  onBlenderUpdated,
   onUpdateUsageLimits,
   onResetUsageLedger,
   onRefreshStatuses,
@@ -209,6 +215,13 @@ export function ConnectionsView({
           </div>
         </div>
       </div>
+
+      {/* Blender MCP Live Tunnel Card */}
+      <BlenderMcpCard
+        status={blender}
+        onStatusChange={onBlenderUpdated}
+        onNotify={onNotify}
+      />
 
       {/* Provider Cards Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">

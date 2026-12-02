@@ -8,11 +8,13 @@ import type {
   AppBootstrapData,
   AppSettings,
   AuthMode,
+  BlenderMcpConfig,
   BrainLookupEvent,
   EffortLevel,
   ExecutionRequest,
   GenerativeUiItem,
   MarketplaceItem,
+  MarketplaceLinkAnalysis,
   MarketplaceSource,
   Mission,
   ProviderId,
@@ -35,6 +37,7 @@ import { ExtensionsService } from './services/extensions';
 import { WorkbenchService } from './services/workbench';
 import { UsageService } from './services/usage';
 import { MarketplaceService } from './services/marketplace';
+import { BlenderMcpService } from './services/blender';
 
 // RAM optimization flags for Chromium / V8
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=384 --expose-gc');
@@ -62,6 +65,7 @@ let extensionsService: ExtensionsService;
 let workbenchService: WorkbenchService;
 let usageService: UsageService;
 let marketplaceService: MarketplaceService;
+let blenderService: BlenderMcpService;
 let orchestrator: OrchestratorEngine;
 const statusCache = {} as Record<ProviderId, ProviderStatus>;
 
@@ -127,7 +131,10 @@ function registerAssetProtocol(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('dopeyes:bootstrap', async (): Promise<AppBootstrapData> => {
-    const statuses = await refreshAllStatuses();
+    const [statuses, blender] = await Promise.all([
+      refreshAllStatuses(),
+      blenderService.testConnection(),
+    ]);
     const settings = store.getSettings();
     return {
       configs: store.getAllProviderConfigs(vault),
@@ -142,6 +149,7 @@ function registerIpcHandlers(): void {
       activities: store.getActivities(),
       generativeUis: store.getGenerativeUis(),
       usage: usageService.getSummary(),
+      blender,
     };
   });
 
@@ -623,6 +631,121 @@ function registerIpcHandlers(): void {
       };
     }
   );
+
+  ipcMain.handle('dopeyes:analyzeMarketplaceUrl', async (_e, url: string) =>
+    marketplaceService.analyzeUrl(url)
+  );
+
+  ipcMain.handle(
+    'dopeyes:installAnalyzedLink',
+    async (
+      _e,
+      payload: {
+        analysis: MarketplaceLinkAnalysis;
+        selectedActionIds: string[];
+        workspaceDir?: string;
+      }
+    ) => {
+      const { analysis, selectedActionIds, workspaceDir } = payload;
+      const selected = analysis.whatWillInstall.filter((a) => selectedActionIds.includes(a.id));
+      let extState = extensionsService.getState();
+      const executedCommands: string[] = [];
+
+      for (const action of selected) {
+        if (action.type === 'dopeyes_skill') {
+          extState = extensionsService.saveSkill({
+            id: `mkt-${analysis.item.id}`,
+            name: analysis.item.name,
+            description: `${analysis.item.description} (${analysis.item.fullName})`,
+            category: 'custom',
+            instruction: analysis.item.skillInstruction || analysis.item.description,
+            enabled: true,
+          });
+        } else if (action.type === 'dopeyes_plugin') {
+          extState = extensionsService.savePlugin({
+            id: `mkt-${analysis.item.id}`,
+            name: analysis.item.name,
+            version: '1.0.0',
+            description: `${analysis.item.description} (${analysis.item.fullName})`,
+            kind: analysis.detectedKind === 'mcp' ? 'plugin' : 'addon',
+            enabled: true,
+            promptHook: analysis.item.skillInstruction || undefined,
+            capabilities: [
+              analysis.detectedKind,
+              analysis.urlType,
+              ...(analysis.item.tags ?? []).slice(0, 3),
+            ],
+          });
+        } else if ((action.type === 'mcp_server' || action.type === 'cli_command') && action.command) {
+          executedCommands.push(action.command.trim());
+        }
+      }
+
+      if (executedCommands.length > 0) {
+        const term = workbenchService.createTerminal({
+          shell: 'powershell',
+          cwd: workspaceDir || store.getSettings().workspaceDir,
+        });
+        const combinedCmd = executedCommands.join(' ; ');
+        setTimeout(() => {
+          workbenchService.writeTerminal(term.id, combinedCmd);
+        }, 450);
+      }
+
+      workbenchService.log(
+        'Main',
+        'success',
+        `Link instalado (${analysis.item.name}): ${selected.length} acción(es) aplicadas${
+          executedCommands.length > 0 ? ` + ${executedCommands.length} comando(s) en Terminal` : ''
+        }`
+      );
+
+      return {
+        ok: true,
+        message:
+          executedCommands.length > 0
+            ? `Instalación aplicada para "${analysis.item.name}" (${selected.length} elemento(s)) y ejecutando ${executedCommands.length} comando(s) en Terminal.`
+            : `"${analysis.item.name}" instalado en DopEyes (${selected.length} elemento(s)).`,
+        extensions: extState,
+        executedCommands,
+      };
+    }
+  );
+
+  // Blender MCP Live Tunnel IPC
+  ipcMain.handle('dopeyes:getBlenderStatus', async () => blenderService.getCachedStatus());
+  ipcMain.handle('dopeyes:updateBlenderConfig', async (_e, partial: Partial<BlenderMcpConfig>) => {
+    const status = await blenderService.updateConfig(partial);
+    workbenchService.log(
+      'Main',
+      status.connected ? 'success' : 'info',
+      `Blender MCP actualizado (${status.host}:${status.port}, túnel ${status.enabled ? 'ACTIVO' : 'pausado'}, ${status.connected ? 'CONECTADO' : 'sin conexión'})`
+    );
+    return status;
+  });
+  ipcMain.handle('dopeyes:testBlenderConnection', async () => blenderService.testConnection());
+  ipcMain.handle('dopeyes:syncBlenderMcpToClis', async () => {
+    const res = await blenderService.syncToClis();
+    workbenchService.log('CLIs', res.ok ? 'success' : 'warn', res.details.join(' | '));
+    return res;
+  });
+  ipcMain.handle('dopeyes:executeBlenderPython', async (_e, code: string) => {
+    const res = await blenderService.executePython(code);
+    workbenchService.log(
+      'CLIs',
+      res.ok ? 'success' : 'error',
+      res.ok ? `Blender bpy ejecutado: ${res.output.slice(0, 120)}` : `Blender bpy error: ${res.error}`
+    );
+    return res;
+  });
+  ipcMain.handle('dopeyes:exportBlenderAddon', async () => {
+    const res = blenderService.exportAddonFile();
+    if (res.ok && fs.existsSync(res.filePath)) {
+      shell.showItemInFolder(res.filePath);
+    }
+    workbenchService.log('Main', 'success', `Addon Blender generado en ${res.filePath}`);
+    return res;
+  });
 }
 
 function createWindow(): void {
@@ -668,12 +791,14 @@ app.whenReady().then(() => {
   );
   usageService = new UsageService((summary) => sendToRenderer('dopeyes:usageUpdate', summary));
   marketplaceService = new MarketplaceService();
+  blenderService = new BlenderMcpService();
   orchestrator = new OrchestratorEngine(
     vault,
     store,
     brainService,
     extensionsService,
     usageService,
+    blenderService,
     (ev: StreamEvent) => {
       if (ev.kind === 'error' && ev.error) {
         workbenchService.log('Orquestador', 'error', `[${ev.provider}] ${ev.error}`);

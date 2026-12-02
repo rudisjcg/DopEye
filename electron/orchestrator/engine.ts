@@ -22,6 +22,7 @@ import type { ProviderContext } from '../providers/base';
 import type { ProjectBrainService } from '../services/brain';
 import type { ExtensionsService } from '../services/extensions';
 import type { UsageService } from '../services/usage';
+import type { BlenderMcpService } from '../services/blender';
 import { redactSecrets } from '../security/redactor';
 
 interface PlannerRawStep {
@@ -76,6 +77,17 @@ function extractGenerativeHtml(raw: string): string | null {
   return null;
 }
 
+function extractBlenderPythonBlocks(raw: string): string[] {
+  const blocks: string[] = [];
+  const rx = /```(?:blender-python|bpy)\s*([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(raw)) !== null) {
+    const code = m[1]?.trim();
+    if (code) blocks.push(code);
+  }
+  return blocks;
+}
+
 function normalizeTaskType(provider: ProviderId, rawType?: string): TaskType {
   if (rawType && VALID_TASK_TYPES.has(rawType)) {
     const t = rawType as TaskType;
@@ -97,6 +109,7 @@ export class OrchestratorEngine {
     private brain: ProjectBrainService,
     private extensions: ExtensionsService,
     private usage: UsageService,
+    private blender: BlenderMcpService,
     private broadcastStream: (event: StreamEvent) => void,
     private broadcastMission: (mission: Mission) => void,
     private broadcastActivity: (activity: AgentActivityEntry) => void,
@@ -281,10 +294,20 @@ export class OrchestratorEngine {
       }
     }
 
-    // Compose system prompt with Skills, Plugins, Restrictions, Generative UI & Brain
+    // Optional Blender MCP Live Tunnel for LLM agents
+    const blenderCfg = this.blender.getConfig();
+    const shouldUseBlenderMcp = isLlm && (req.useBlenderMcp ?? blenderCfg.enabled);
+    const blenderContext = shouldUseBlenderMcp ? this.blender.buildAgentPromptContext() : null;
+    if (shouldUseBlenderMcp) {
+      const bMsg = `Túnel Blender MCP inyectado (${blenderCfg.host}:${blenderCfg.port})`;
+      this.pushActivityLog(activity, 'tool', bMsg);
+    }
+
+    // Compose system prompt with Skills, Plugins, Restrictions, Generative UI, Blender MCP & Brain
+    const baseWithBlender = [req.systemPrompt, blenderContext].filter(Boolean).join('\n\n') || undefined;
     const rawSystemPrompt = isLlm
       ? this.extensions.composeSystemPrompt({
-          baseSystemPrompt: req.systemPrompt,
+          baseSystemPrompt: baseWithBlender,
           skillIds: req.skillIds,
           brainContext,
           generativeUi: req.generativeUi,
@@ -330,6 +353,15 @@ export class OrchestratorEngine {
           runId,
           workspaceDir,
           systemPrompt: composedSystemPrompt,
+          mcpConfigPath: shouldUseBlenderMcp ? this.blender.getMcpConfigPath() : req.mcpConfigPath,
+          blenderMcp: shouldUseBlenderMcp
+            ? {
+                host: blenderCfg.host,
+                port: blenderCfg.port,
+                command: blenderCfg.mcpCommand,
+                args: blenderCfg.mcpArgs,
+              }
+            : req.blenderMcp,
           params: { ...req.params, model, effort },
         },
         config,
@@ -358,6 +390,53 @@ export class OrchestratorEngine {
           extraOnEvent?.(event);
         }
       );
+
+      // Auto-execute ```blender-python``` / ```bpy``` blocks through the live Blender TCP tunnel
+      if (shouldUseBlenderMcp && blenderCfg.autoExecuteBlocks && result.output && req.taskType !== 'plan') {
+        const bpyBlocks = extractBlenderPythonBlocks(result.output);
+        if (bpyBlocks.length > 0) {
+          const execSummaries: string[] = [];
+          for (let i = 0; i < bpyBlocks.length; i++) {
+            const label = `Blender MCP: ejecutando bloque bpy #${i + 1} en ${blenderCfg.host}:${blenderCfg.port}...`;
+            this.pushActivityLog(activity, 'tool', label);
+            const ev: StreamEvent = {
+              runId,
+              missionId: req.missionId,
+              stepId: req.stepId,
+              provider: req.provider,
+              kind: 'tool',
+              message: label,
+              timestamp: new Date().toISOString(),
+            };
+            this.broadcastStream(ev);
+            extraOnEvent?.(ev);
+
+            const bRes = await this.blender.executePython(bpyBlocks[i]);
+            if (bRes.ok) {
+              const okMsg = `Bloque #${i + 1} ejecutado en Blender: ${bRes.output.slice(0, 300)}`;
+              execSummaries.push(`- [OK] ${okMsg}`);
+              this.pushActivityLog(activity, 'tool', okMsg);
+            } else {
+              const errMsg = `Bloque #${i + 1} falló en Blender: ${bRes.error || 'Error desconocido'}`;
+              execSummaries.push(`- [ERROR] ${errMsg}`);
+              this.pushActivityLog(activity, 'error', errMsg);
+            }
+          }
+          const summaryFooter = `\n\n---\n### Resultado del Túnel Blender MCP\n${execSummaries.join('\n')}`;
+          result.output += summaryFooter;
+          const deltaEv: StreamEvent = {
+            runId,
+            missionId: req.missionId,
+            stepId: req.stepId,
+            provider: req.provider,
+            kind: 'delta',
+            delta: summaryFooter,
+            timestamp: new Date().toISOString(),
+          };
+          this.broadcastStream(deltaEv);
+          extraOnEvent?.(deltaEv);
+        }
+      }
 
       // Extract Generative UI HTML if present and plugin enabled
       let generatedUi: GenerativeUiItem | undefined;
@@ -524,11 +603,16 @@ export class OrchestratorEngine {
       })
       .join('\n');
 
+    const blenderCfg = this.blender.getConfig();
+    const blenderPlannerNote = blenderCfg.enabled
+      ? `\nTúnel Blender MCP ACTIVO (${blenderCfg.host}:${blenderCfg.port}): los agentes Claude, Codex y Antigravity pueden editar la escena abierta en Blender directamente mediante las herramientas MCP de Blender (o bloques \`\`\`blender-python\`\`\`). Si el objetivo involucra Blender, delega los pasos de edición 3D a Claude/Codex/Antigravity indicando exactamente qué modificar en Blender.`
+      : '';
+
     const systemPrompt = `Eres el Orquestador Central de DopEyes, una app desktop local que coordina múltiples suscripciones de IA (Claude, Antigravity, Codex, Tripo3D y ElevenLabs).
 Descompón el objetivo del usuario en un plan claro y delegable entre los especialistas disponibles.
 
 Proveedores disponibles:
-${availableList}
+${availableList}${blenderPlannerNote}
 
 Reglas estrictas:
 1. Responde ÚNICAMENTE con un objeto JSON válido (sin texto fuera del JSON).

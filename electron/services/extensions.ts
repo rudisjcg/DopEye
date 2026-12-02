@@ -216,6 +216,18 @@ const DEFAULT_SUBAGENTS: SubAgentTemplate[] = [
     useBrain: false,
     builtIn: true,
   },
+  {
+    id: 'sub-blender-mcp',
+    name: 'Artista Blender MCP',
+    role: 'Edición 3D en vivo en Blender',
+    provider: 'claude',
+    model: 'claude-sonnet-5-5',
+    skillIds: ['skill-gamedev-multimedia'],
+    systemPrompt:
+      'Eres un artista técnico y modelador experto en Blender (bpy). Cuando el túnel Blender MCP esté activo, usa las herramientas MCP de Blender para inspeccionar la escena y ejecutar cambios en vivo (o emite bloques ```blender-python con código bpy limpio y seguro).',
+    useBrain: false,
+    builtIn: true,
+  },
 ];
 
 interface PersistedExtensions {

@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Bot,
+  Box,
   Brain,
   CheckCircle2,
   ChevronDown,
@@ -24,6 +25,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  BlenderMcpStatus,
   EffortLevel,
   ExtensionsState,
   Mission,
@@ -50,10 +52,12 @@ interface MissionControlViewProps {
   usage: Record<ProviderId, ProviderUsageSummary>;
   extensions: ExtensionsState;
   brain: ProjectBrain | null;
+  blender: BlenderMcpStatus;
   workspaceDir: string;
   defaultCoordinator: ProviderId;
   onPickWorkspace: () => void;
   onGenerateBrain: () => Promise<void>;
+  onToggleBlenderTunnel: () => Promise<void>;
   onMissionCreatedOrUpdated: (mission: Mission) => void;
   onMissionDeleted: (missionId: string) => void;
   onOpenConnections: () => void;
@@ -85,10 +89,12 @@ export function MissionControlView({
   usage,
   extensions,
   brain,
+  blender,
   workspaceDir,
   defaultCoordinator,
   onPickWorkspace,
   onGenerateBrain,
+  onToggleBlenderTunnel,
   onMissionCreatedOrUpdated,
   onMissionDeleted,
   onOpenConnections,
@@ -143,6 +149,7 @@ export function MissionControlView({
   };
 
   const handlePlan = async () => {
+    if (planning) return;
     if (!goal.trim()) {
       onNotify('Describe primero tu objetivo para que el coordinador genere el plan.', 'error');
       return;
@@ -375,8 +382,16 @@ export function MissionControlView({
         <textarea
           value={goal}
           onChange={(e) => setGoal(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              if (!planning) {
+                void handlePlan();
+              }
+            }
+          }}
           rows={2}
-          placeholder="Describe la tarea o meta del proyecto (los agentes consultarán el Cerebro para encontrar funciones al instante)..."
+          placeholder="Describe la tarea o meta del proyecto (Enter para generar plan, Shift+Enter para nueva línea)..."
           className="w-full rounded-xl bg-zinc-950 border border-zinc-800 focus:border-indigo-500 px-3.5 py-2 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-600 outline-none resize-none"
         />
 
@@ -430,6 +445,33 @@ export function MissionControlView({
             >
               <Brain className="w-3.5 h-3.5 text-emerald-400" />
               {brain ? (useBrain ? 'Cerebro ON' : 'Cerebro OFF') : 'Cerebro'}
+            </button>
+
+            {/* Blender MCP Tunnel Toggle */}
+            <button
+              type="button"
+              onClick={() => void onToggleBlenderTunnel()}
+              className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition ${
+                blender.enabled
+                  ? blender.connected
+                    ? 'bg-orange-500/20 border-orange-500/45 text-orange-200'
+                    : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+              }`}
+              title={
+                blender.enabled
+                  ? blender.connected
+                    ? `Túnel Blender MCP activo y conectado (${blender.host}:${blender.port})`
+                    : `Túnel Blender MCP activo (esperando Blender en ${blender.host}:${blender.port})`
+                  : 'Activar túnel Blender MCP para que los agentes editen en Blender'
+              }
+            >
+              <Box className="w-3.5 h-3.5 text-orange-400" />
+              {blender.enabled
+                ? blender.connected
+                  ? 'Blender MCP ON'
+                  : 'Blender MCP (esperando)'
+                : 'Blender MCP'}
             </button>
           </div>
 
