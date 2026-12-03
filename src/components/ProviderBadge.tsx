@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sparkles, Terminal, Box, AudioLines, Cpu } from 'lucide-react';
+import { Sparkles, Terminal, Box, AudioLines, Cpu, Server } from 'lucide-react';
 import type { ProviderId } from '@shared/types';
 import { PROVIDERS_META } from '@shared/providers-meta';
 
@@ -17,6 +17,8 @@ export function ProviderIcon({
       return <Cpu className={className} />;
     case 'codex':
       return <Terminal className={className} />;
+    case 'local':
+      return <Server className={className} />;
     case 'tripo':
       return <Box className={className} />;
     case 'elevenlabs':

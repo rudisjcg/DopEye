@@ -143,8 +143,7 @@ export const antigravityAdapter: ProviderAdapter = {
     emit: EmitEventFn
   ): Promise<ExecutionResult> {
     const runId = req.runId ?? crypto.randomUUID();
-    let model = req.params?.model || config.model || 'gemini-3.1-pro-preview';
-    if (model === 'gemini-2.5-pro') model = 'gemini-3.1-pro-preview';
+    let model = req.params?.model || config.model || 'gemini-4-carbon';
     const effort = req.params?.effort || config.effort || 'medium';
 
     if (config.mode === 'cli') {
@@ -153,10 +152,19 @@ export const antigravityAdapter: ProviderAdapter = {
         throw new Error('CLI `agy` no encontrado. Instálalo o cambia a modo API Key.');
       }
 
-      emit(makeEvent(req, runId, { kind: 'status', message: 'Ejecutando Antigravity CLI (`agy`)...' }));
+      emit(
+        makeEvent(req, runId, {
+          kind: 'status',
+          message: `Executing Antigravity CLI (\`agy\` · ${model} · effort: ${effort})...`,
+        })
+      );
+      const historyBlock =
+        req.messages && req.messages.length > 0
+          ? req.messages.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n\n') + '\n\n'
+          : '';
       const fullPrompt = req.systemPrompt
-        ? `${req.systemPrompt}\n\n---\n\n${req.prompt}`
-        : req.prompt;
+        ? `${req.systemPrompt}\n\n---\n\n${historyBlock}${req.prompt}`
+        : `${historyBlock}${req.prompt}`;
 
       // Avoid Windows command-line length limits (~8191 chars in cmd.exe / 32KB in CreateProcess)
       // and newline truncation by writing large/multiline prompts to a temp file.
@@ -246,8 +254,19 @@ export const antigravityAdapter: ProviderAdapter = {
           xhigh: 24576,
           max: 32768,
         };
+        const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+        if (req.messages && req.messages.length > 0) {
+          for (const m of req.messages) {
+            contents.push({
+              role: m.role === 'assistant' ? 'model' : 'user',
+              parts: [{ text: m.content }],
+            });
+          }
+        }
+        contents.push({ role: 'user', parts: [{ text: req.prompt }] });
+
         const body: Record<string, unknown> = {
-          contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
+          contents,
         };
         if (includeThinking) {
           body.generationConfig = {

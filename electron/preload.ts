@@ -27,6 +27,8 @@ const api: DopEyesAPI = {
   planMission: (payload) => ipcRenderer.invoke('dopeyes:planMission', payload),
   saveMission: (mission) => ipcRenderer.invoke('dopeyes:saveMission', mission),
   deleteMission: (missionId) => ipcRenderer.invoke('dopeyes:deleteMission', missionId),
+  approveAndExecuteMission: (missionId) =>
+    ipcRenderer.invoke('dopeyes:approveAndExecuteMission', missionId),
   executeMission: (missionId) => ipcRenderer.invoke('dopeyes:executeMission', missionId),
   executeMissionStep: (missionId, stepId) =>
     ipcRenderer.invoke('dopeyes:executeMissionStep', missionId, stepId),
@@ -103,6 +105,16 @@ const api: DopEyesAPI = {
   syncBlenderMcpToClis: () => ipcRenderer.invoke('dopeyes:syncBlenderMcpToClis'),
   executeBlenderPython: (code) => ipcRenderer.invoke('dopeyes:executeBlenderPython', code),
   exportBlenderAddon: () => ipcRenderer.invoke('dopeyes:exportBlenderAddon'),
+
+  // Fast Web Search, Quick Tunnels, Local Models & Persistent Logs
+  webSearch: (query) => ipcRenderer.invoke('dopeyes:webSearch', query),
+  startPortTunnel: (port, provider) =>
+    ipcRenderer.invoke('dopeyes:startPortTunnel', port, provider),
+  detectLocalModels: () => ipcRenderer.invoke('dopeyes:detectLocalModels'),
+  getLogFilesInfo: () => ipcRenderer.invoke('dopeyes:getLogFilesInfo'),
+  openLogsFolder: () => ipcRenderer.invoke('dopeyes:openLogsFolder'),
+  exportErrorReport: () => ipcRenderer.invoke('dopeyes:exportErrorReport'),
+  reportRendererError: (payload) => ipcRenderer.invoke('dopeyes:reportRendererError', payload),
 
   // Streams
   onStreamEvent: (cb: (event: StreamEvent) => void) => {

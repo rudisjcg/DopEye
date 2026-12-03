@@ -1,4 +1,6 @@
-export type ProviderId = 'claude' | 'antigravity' | 'codex' | 'tripo' | 'elevenlabs';
+export type ProviderId = 'claude' | 'antigravity' | 'codex' | 'local' | 'tripo' | 'elevenlabs';
+
+export type UiLanguage = 'es' | 'en';
 
 export type AuthMode = 'cli' | 'api';
 
@@ -103,6 +105,8 @@ export interface ExecutionRequest {
   agentRole?: string;
   parentRunId?: string;
   generativeUi?: boolean;
+  useWebSearch?: boolean;
+  messages?: Array<{ role: 'user' | 'assistant'; content: string }>;
 }
 
 export interface ExecutionResult {
@@ -172,8 +176,22 @@ export interface Mission {
   workspaceDir: string;
   skillIds?: string[];
   useBrain?: boolean;
-  status: 'draft' | 'planning' | 'ready' | 'running' | 'completed' | 'failed' | 'cancelled';
+  useWebSearch?: boolean;
+  status:
+    | 'draft'
+    | 'planning'
+    | 'awaiting_approval'
+    | 'ready'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'cancelled';
   summary?: string;
+  planMarkdown?: string;
+  planFilePath?: string;
+  approved?: boolean;
+  approvedAt?: string;
+  implementationSummary?: string;
   steps: MissionStep[];
   createdAt: string;
   updatedAt: string;
@@ -614,6 +632,33 @@ export interface AppSettings {
   recentWorkspaces?: string[];
   defaultCoordinator: ProviderId;
   useBrainByDefault: boolean;
+  uiLanguage: UiLanguage;
+  forceEnglishLlm: boolean;
+  tokenSaverMode: boolean;
+  fastWebSearchEnabled: boolean;
+}
+
+export interface LogFilesInfo {
+  logsDir: string;
+  errorLogPath: string;
+  fullLogPath: string;
+  errorCount: number;
+  warnCount: number;
+  recentErrors: string[];
+}
+
+export interface WebSearchHit {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export interface WebSearchResult {
+  query: string;
+  hits: WebSearchHit[];
+  compactContext: string;
+  cached: boolean;
+  durationMs: number;
 }
 
 export interface AppBootstrapData {
@@ -624,6 +669,7 @@ export interface AppBootstrapData {
   settings: AppSettings;
   encryptionAvailable: boolean;
   artifactsDir: string;
+  logsDir: string;
   brain: ProjectBrain | null;
   extensions: ExtensionsState;
   activities: AgentActivityEntry[];
@@ -672,9 +718,11 @@ export interface DopEyesAPI {
     enabledProviders?: ProviderId[];
     skillIds?: string[];
     useBrain?: boolean;
+    useWebSearch?: boolean;
   }) => Promise<Mission>;
   saveMission: (mission: Mission) => Promise<Mission>;
   deleteMission: (missionId: string) => Promise<{ ok: boolean }>;
+  approveAndExecuteMission: (missionId: string) => Promise<Mission>;
   executeMission: (missionId: string) => Promise<Mission>;
   executeMissionStep: (missionId: string, stepId: string) => Promise<Mission>;
   cancelMission: (missionId: string) => Promise<{ ok: boolean }>;
@@ -768,6 +816,31 @@ export interface DopEyesAPI {
   }>;
   executeBlenderPython: (code: string) => Promise<BlenderExecResult>;
   exportBlenderAddon: () => Promise<{ ok: boolean; filePath: string; message: string }>;
+
+  // Fast Web Search, Tunnels, Local Models & Persistent Error/Warning Logs
+  webSearch: (query: string) => Promise<WebSearchResult>;
+  startPortTunnel: (port: number, provider?: 'cloudflared' | 'localtunnel') => Promise<{
+    ok: boolean;
+    sessionId?: string;
+    message: string;
+  }>;
+  detectLocalModels: () => Promise<{
+    running: boolean;
+    backend?: 'ollama' | 'lmstudio' | 'openai-compat';
+    baseUrl?: string;
+    models: string[];
+    loadedModels: string[];
+    message: string;
+  }>;
+  getLogFilesInfo: () => Promise<LogFilesInfo>;
+  openLogsFolder: () => Promise<void>;
+  exportErrorReport: () => Promise<{ ok: boolean; filePath: string; content: string }>;
+  reportRendererError: (payload: {
+    level: 'error' | 'warn';
+    source: string;
+    message: string;
+    stack?: string;
+  }) => Promise<void>;
 
   // Live Events
   onStreamEvent: (cb: (event: StreamEvent) => void) => () => void;
