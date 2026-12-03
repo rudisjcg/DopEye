@@ -1,16 +1,21 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AudioLines,
   Box,
   Brain,
   Copy,
+  GitBranch,
+  Globe,
   Image as ImageIcon,
   LayoutGrid,
   Loader2,
+  MessageSquarePlus,
+  Pin,
   Play,
   RefreshCw,
   Square,
+  Trash2,
 } from 'lucide-react';
 import type {
   Artifact,
@@ -24,6 +29,7 @@ import type {
   ProviderUsageSummary,
   StreamEvent,
   TaskType,
+  UiLanguage,
 } from '@shared/types';
 import { PROVIDER_ORDER, PROVIDERS_META } from '@shared/providers-meta';
 import { ProviderIcon } from '../components/ProviderBadge';
@@ -32,6 +38,41 @@ import { EffortSelector } from '../components/EffortSelector';
 import { UsageInlinePill } from '../components/UsagePanel';
 import { ModelViewer3D } from '../components/ModelViewer3D';
 import { AudioPlayerCard } from '../components/AudioPlayerCard';
+import { tr } from '../i18n/translations';
+
+interface StudioMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  provider?: ProviderId;
+  model?: string;
+  effort?: EffortLevel;
+  durationMs?: number;
+  tokens?: { input: number; output: number };
+  createdAt: string;
+}
+
+interface StudioThread {
+  id: string;
+  title: string;
+  pinned?: boolean;
+  branchedFrom?: string;
+  messages: StudioMessage[];
+  updatedAt: string;
+}
+
+const THREADS_STORAGE_KEY = 'dopeyes-studio-threads-v1';
+
+function loadSavedThreads(): StudioThread[] {
+  try {
+    const raw = localStorage.getItem(THREADS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StudioThread[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 interface DirectStudioViewProps {
   selectedProvider: ProviderId;
@@ -42,11 +83,13 @@ interface DirectStudioViewProps {
   extensions: ExtensionsState;
   brain: ProjectBrain | null;
   workspaceDir: string;
+  uiLanguage: UiLanguage;
   latestStreamEvent: StreamEvent | null;
   onArtifactCreated: (art: Artifact) => void;
   onOpenConnections: () => void;
   onModelChange: (id: ProviderId, model: string) => Promise<void>;
   onEffortChange: (id: ProviderId, effort: EffortLevel) => Promise<void>;
+  onSyncModels: (id: ProviderId) => Promise<void>;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -59,18 +102,22 @@ export function DirectStudioView({
   extensions,
   brain,
   workspaceDir,
+  uiLanguage,
   latestStreamEvent,
   onArtifactCreated,
   onOpenConnections,
   onModelChange,
   onEffortChange,
+  onSyncModels,
   onNotify,
 }: DirectStudioViewProps) {
+  const lang = uiLanguage;
   const [prompt, setPrompt] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
   const [llmMode, setLlmMode] = useState<'chat' | 'code'>('code');
   const [generativeUi, setGenerativeUi] = useState(false);
   const [useBrain, setUseBrain] = useState(true);
+  const [useWebSearch, setUseWebSearch] = useState(false);
   const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>(
     extensions.skills.filter((s) => s.enabled).map((s) => s.id)
   );
@@ -81,6 +128,11 @@ export function DirectStudioView({
   const [selectedVoiceId, setSelectedVoiceId] = useState<string>('');
   const [loadingVoices, setLoadingVoices] = useState(false);
   const [sfxDuration, setSfxDuration] = useState<number>(4);
+
+  // T3 Chat-inspired local-first threads + branching
+  const [threads, setThreads] = useState<StudioThread[]>(() => loadSavedThreads());
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(() => loadSavedThreads()[0]?.id ?? null);
+  const [showThreadsBar, setShowThreadsBar] = useState(true);
 
   const [running, setRunning] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -95,7 +147,74 @@ export function DirectStudioView({
   const isLlm =
     selectedProvider === 'claude' ||
     selectedProvider === 'antigravity' ||
-    selectedProvider === 'codex';
+    selectedProvider === 'codex' ||
+    selectedProvider === 'local';
+
+  const activeThread = useMemo(
+    () => threads.find((t) => t.id === activeThreadId) ?? null,
+    [threads, activeThreadId]
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(threads.slice(0, 40)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [threads]);
+
+  const handleNewThread = () => {
+    const id = crypto.randomUUID();
+    const next: StudioThread = {
+      id,
+      title: tr(lang, 'Nuevo hilo', 'New thread'),
+      messages: [],
+      updatedAt: new Date().toISOString(),
+    };
+    setThreads((prev) => [next, ...prev]);
+    setActiveThreadId(id);
+    setOutput('');
+    setResultArtifact(null);
+  };
+
+  const handleForkFromMessage = (msgIndex: number) => {
+    if (!activeThread) return;
+    const sliced = activeThread.messages.slice(0, msgIndex + 1);
+    const id = crypto.randomUUID();
+    const forked: StudioThread = {
+      id,
+      title: `Branch: ${activeThread.title.slice(0, 32)}`,
+      branchedFrom: activeThread.title,
+      messages: sliced,
+      updatedAt: new Date().toISOString(),
+    };
+    setThreads((prev) => [forked, ...prev]);
+    setActiveThreadId(id);
+    onNotify(
+      tr(
+        lang,
+        'Rama creada (T3 Branch). Ahora puedes cambiar de modelo y continuar desde este punto.',
+        'Branch created. Switch models freely and continue from this message.'
+      ),
+      'success'
+    );
+  };
+
+  const handleTogglePinThread = (id: string) => {
+    setThreads((prev) =>
+      prev
+        .map((t) => (t.id === id ? { ...t, pinned: !t.pinned } : t))
+        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+    );
+  };
+
+  const handleDeleteThread = (id: string) => {
+    setThreads((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      if (activeThreadId === id) setActiveThreadId(next[0]?.id ?? null);
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (!latestStreamEvent || !activeRunId || latestStreamEvent.runId !== activeRunId) return;
@@ -160,16 +279,59 @@ export function DirectStudioView({
     }
 
     const runId = crypto.randomUUID();
+    const startedMs = Date.now();
+    const userText = prompt.trim() || '3D model from reference image';
     setActiveRunId(runId);
     setRunning(true);
     setOutput('');
-    setStatusLine(`Iniciando ${meta.name} (${cfg.model})...`);
+    setStatusLine(`Running ${meta.name} (${cfg.model} · ${cfg.effort || 'medium'})...`);
     setProgress(selectedProvider === 'tripo' || selectedProvider === 'elevenlabs' ? 5 : null);
     setResultArtifact(null);
 
     let taskType: TaskType = llmMode;
     if (selectedProvider === 'tripo') taskType = tripoMode;
     if (selectedProvider === 'elevenlabs') taskType = elevenMode;
+
+    // Ensure thread exists for LLM multi-turn & branching
+    let targetThreadId = activeThreadId;
+    const priorMessages =
+      isLlm && activeThread
+        ? activeThread.messages.slice(-10).map((m) => ({ role: m.role, content: m.content }))
+        : [];
+
+    if (isLlm) {
+      const userMsg: StudioMessage = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: userText,
+        createdAt: new Date().toISOString(),
+      };
+      if (!targetThreadId || !threads.some((t) => t.id === targetThreadId)) {
+        targetThreadId = crypto.randomUUID();
+        const created: StudioThread = {
+          id: targetThreadId,
+          title: userText.slice(0, 44),
+          messages: [userMsg],
+          updatedAt: userMsg.createdAt,
+        };
+        setThreads((prev) => [created, ...prev]);
+        setActiveThreadId(targetThreadId);
+      } else {
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === targetThreadId
+              ? {
+                  ...t,
+                  title: t.messages.length === 0 ? userText.slice(0, 44) : t.title,
+                  messages: [...t.messages, userMsg],
+                  updatedAt: userMsg.createdAt,
+                }
+              : t
+          )
+        );
+      }
+      setPrompt('');
+    }
 
     const voiceObj = voices.find((v) => v.voice_id === selectedVoiceId);
 
@@ -178,12 +340,14 @@ export function DirectStudioView({
         runId,
         provider: selectedProvider,
         taskType,
-        prompt: prompt.trim() || '3D model from reference image',
+        prompt: userText,
         systemPrompt: systemPrompt.trim() || undefined,
         workspaceDir,
         skillIds: isLlm ? selectedSkillIds : undefined,
         useBrain: isLlm ? useBrain : false,
+        useWebSearch: isLlm ? useWebSearch : false,
         generativeUi: isLlm ? generativeUi : false,
+        messages: priorMessages.length > 0 ? priorMessages : undefined,
         params: {
           model: cfg.model,
           effort: cfg.effort || 'medium',
@@ -194,15 +358,38 @@ export function DirectStudioView({
           modelVersion: selectedProvider === 'tripo' ? cfg.model : undefined,
         },
       });
-      setOutput(res.output || output);
+      const finalOut = res.output || output;
+      setOutput(finalOut);
+      if (isLlm && targetThreadId) {
+        const assistantMsg: StudioMessage = {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: finalOut,
+          provider: selectedProvider,
+          model: res.model,
+          effort: res.effort,
+          durationMs: Date.now() - startedMs,
+          tokens: res.usageTokens
+            ? { input: res.usageTokens.input, output: res.usageTokens.output }
+            : undefined,
+          createdAt: new Date().toISOString(),
+        };
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === targetThreadId
+              ? { ...t, messages: [...t.messages, assistantMsg], updatedAt: assistantMsg.createdAt }
+              : t
+          )
+        );
+      }
       if (res.artifacts.length > 0) {
         setResultArtifact(res.artifacts[0]);
         onArtifactCreated(res.artifacts[0]);
       }
       setStatusLine(
-        `Completado (${res.model})${res.brainHits ? ` · ${res.brainHits} símbolos del Cerebro` : ''}`
+        `Done (${res.model} · ${Date.now() - startedMs}ms)${res.brainHits ? ` · ${res.brainHits} Brain symbols` : ''}`
       );
-      onNotify(`${meta.name} completó la tarea.`, 'success');
+      onNotify(`${meta.name} completed.`, 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setStatusLine(`Error: ${msg}`);
@@ -266,6 +453,7 @@ export function DirectStudioView({
               config={cfg}
               value={cfg.model}
               onChange={(m) => void onModelChange(selectedProvider, m)}
+              onSyncModels={onSyncModels}
               compact
             />
           </div>
@@ -365,6 +553,19 @@ export function DirectStudioView({
               </div>
 
               <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setUseWebSearch((v) => !v)}
+                  className={`text-[10.5px] px-2 py-0.5 rounded-full border flex items-center gap-1 transition ${
+                    useWebSearch
+                      ? 'bg-sky-500/20 border-sky-500/40 text-sky-200'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-500 hover:text-zinc-300'
+                  }`}
+                  title={tr(lang, 'Búsqueda web rápida (~350 tokens)', 'Fast low-token web search (~350 tokens)')}
+                >
+                  <Globe className="w-3 h-3" />
+                  {useWebSearch ? 'Web ON' : 'Web'}
+                </button>
                 <button
                   type="button"
                   onClick={() => setUseBrain((v) => !v)}
@@ -567,24 +768,88 @@ export function DirectStudioView({
           )}
         </div>
 
-        {/* Output */}
+        {/* Output + T3 Chat-Style Multi-Turn Thread & Branching */}
         <div className="lg:col-span-7 overflow-y-auto p-5 space-y-4 bg-[#0c0f15]">
+          {isLlm && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800/70">
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={handleNewThread}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 text-[11px] font-medium flex items-center gap-1 shrink-0 transition"
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5" />
+                  {tr(lang, 'Nuevo hilo', 'New chat')}
+                </button>
+                {showThreadsBar &&
+                  threads.slice(0, 6).map((t) => {
+                    const active = t.id === activeThread?.id;
+                    return (
+                      <div
+                        key={t.id}
+                        onClick={() => setActiveThreadId(t.id)}
+                        className={`px-2 py-1 rounded-lg border text-[10.5px] flex items-center gap-1.5 cursor-pointer shrink-0 max-w-[170px] transition ${
+                          active
+                            ? 'bg-zinc-800 border-zinc-600 text-white'
+                            : 'bg-zinc-900/60 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {t.branchedFrom && <GitBranch className="w-3 h-3 text-cyan-400 shrink-0" />}
+                        <span className="truncate">{t.title}</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleTogglePinThread(t.id);
+                          }}
+                          className={`hover:text-amber-300 ${t.pinned ? 'text-amber-400' : 'text-zinc-600'}`}
+                          title="Pin thread"
+                        >
+                          <Pin className="w-2.5 h-2.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteThread(t.id);
+                          }}
+                          className="text-zinc-600 hover:text-rose-400"
+                          title="Delete thread"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+              </div>
+              {threads.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowThreadsBar((v) => !v)}
+                  className="text-[10px] text-zinc-500 hover:text-zinc-300"
+                >
+                  {showThreadsBar ? `${threads.length} threads` : `Show (${threads.length})`}
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-xs text-zinc-400">
               {running && <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin" />}
-              <span>{statusLine || 'Salida en vivo'}</span>
+              <span>{statusLine || tr(lang, 'Salida en vivo', 'Live output')}</span>
             </div>
             {output && (
               <button
                 type="button"
                 onClick={() => {
                   void navigator.clipboard.writeText(output);
-                  onNotify('Copiado al portapapeles.', 'success');
+                  onNotify(tr(lang, 'Copiado al portapapeles.', 'Copied to clipboard.'), 'success');
                 }}
                 className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-200 flex items-center gap-1.5"
               >
                 <Copy className="w-3 h-3" />
-                Copiar
+                {tr(lang, 'Copiar', 'Copy')}
               </button>
             )}
           </div>
@@ -629,22 +894,105 @@ export function DirectStudioView({
             </div>
           )}
 
-          {output ? (
-            <pre className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 text-xs font-mono text-zinc-200 whitespace-pre-wrap leading-relaxed">
-              {output}
-            </pre>
-          ) : !resultArtifact ? (
-            <div className="h-80 rounded-2xl border border-dashed border-zinc-800 flex flex-col items-center justify-center text-center p-6 text-zinc-500">
-              {selectedProvider === 'tripo' ? (
-                <Box className="w-8 h-8 text-zinc-700 mb-2" />
-              ) : selectedProvider === 'elevenlabs' ? (
-                <AudioLines className="w-8 h-8 text-zinc-700 mb-2" />
-              ) : (
-                <ProviderIcon id={selectedProvider} className="w-8 h-8 text-zinc-700 mb-2" />
+          {/* Multi-turn conversation history with T3-style Fork/Branch per message */}
+          {isLlm && activeThread && activeThread.messages.length > 0 && (
+            <div className="space-y-3">
+              {activeThread.messages.map((msg, idx) => (
+                <div
+                  key={msg.id}
+                  className={`rounded-2xl border p-3.5 space-y-2 ${
+                    msg.role === 'user'
+                      ? 'bg-indigo-500/10 border-indigo-500/30 ml-8'
+                      : 'bg-zinc-950 border-zinc-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <div className="flex items-center gap-2 text-zinc-400">
+                      <span className="font-semibold text-zinc-200">
+                        {msg.role === 'user' ? 'You' : msg.provider ? PROVIDERS_META[msg.provider].name : 'AI'}
+                      </span>
+                      {msg.model && <span className="font-mono text-zinc-500">{msg.model}</span>}
+                      {msg.effort && (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-400">
+                          {msg.effort}
+                        </span>
+                      )}
+                      {msg.durationMs && (
+                        <span className="font-mono text-emerald-400/80">
+                          {(msg.durationMs / 1000).toFixed(1)}s
+                        </span>
+                      )}
+                      {msg.tokens && (msg.tokens.input > 0 || msg.tokens.output > 0) && (
+                        <span className="font-mono text-zinc-500">
+                          {msg.tokens.input + msg.tokens.output} tok
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleForkFromMessage(idx)}
+                        className="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-cyan-300 flex items-center gap-1 transition"
+                        title={tr(lang, 'Crear rama desde este mensaje para probar otro modelo', 'Fork branch from this message to try another model')}
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        Fork
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(msg.content);
+                          onNotify(tr(lang, 'Mensaje copiado.', 'Message copied.'), 'success');
+                        }}
+                        className="p-1 rounded bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white"
+                      >
+                        <Copy className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="text-xs font-mono text-zinc-200 whitespace-pre-wrap leading-relaxed">
+                    {msg.content}
+                  </pre>
+                </div>
+              ))}
+              {running && output && (
+                <div className="rounded-2xl border border-indigo-500/40 bg-zinc-950 p-3.5">
+                  <div className="text-[10.5px] text-indigo-300 mb-1.5 flex items-center gap-1.5">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Streaming {meta.name} ({cfg.model})...
+                  </div>
+                  <pre className="text-xs font-mono text-zinc-200 whitespace-pre-wrap leading-relaxed">
+                    {output}
+                  </pre>
+                </div>
               )}
-              <p className="text-xs">El resultado de {meta.name} aparecerá aquí en vivo.</p>
             </div>
-          ) : null}
+          )}
+
+          {(!isLlm || !activeThread || activeThread.messages.length === 0) && (
+            output ? (
+              <pre className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 text-xs font-mono text-zinc-200 whitespace-pre-wrap leading-relaxed">
+                {output}
+              </pre>
+            ) : !resultArtifact ? (
+              <div className="h-80 rounded-2xl border border-dashed border-zinc-800 flex flex-col items-center justify-center text-center p-6 text-zinc-500">
+                {selectedProvider === 'tripo' ? (
+                  <Box className="w-8 h-8 text-zinc-700 mb-2" />
+                ) : selectedProvider === 'elevenlabs' ? (
+                  <AudioLines className="w-8 h-8 text-zinc-700 mb-2" />
+                ) : (
+                  <ProviderIcon id={selectedProvider} className="w-8 h-8 text-zinc-700 mb-2" />
+                )}
+                <p className="text-xs">
+                  {tr(
+                    lang,
+                    `El resultado de ${meta.name} aparecerá aquí en vivo. Puedes cambiar de modelo o hacer Fork en cualquier momento.`,
+                    `${meta.name} output will stream here. Switch models or Fork branches anytime.`
+                  )}
+                </p>
+              </div>
+            ) : null
+          )}
         </div>
       </div>
     </div>

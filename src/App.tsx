@@ -4,6 +4,7 @@ import { AlertCircle, CheckCircle2, Info, Loader2 } from 'lucide-react';
 import type {
   AgentActivityEntry,
   AppBootstrapData,
+  AppSettings,
   Artifact,
   BlenderMcpStatus,
   BottomPanelTab,
@@ -29,6 +30,7 @@ import { TopModularDock, type WorkspacePreset } from './components/TopModularDoc
 import { BottomWorkbench } from './components/BottomWorkbench';
 import { StatusBar } from './components/StatusBar';
 import { BrainLookupPopup } from './components/BrainLookupPopup';
+import { CommandPalette } from './components/CommandPalette';
 import { MissionControlView } from './views/MissionControlView';
 import { DirectStudioView } from './views/DirectStudioView';
 import { VaultView } from './views/VaultView';
@@ -59,6 +61,7 @@ export function App() {
   const [codeSamplerSignal, setCodeSamplerSignal] = useState(0);
   const [latestStreamEvent, setLatestStreamEvent] = useState<StreamEvent | null>(null);
   const [brainLookupEvent, setBrainLookupEvent] = useState<BrainLookupEvent | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   // VS Code-Style Bottom Workbench state (CLOSED by default)
@@ -90,16 +93,46 @@ export function App() {
     }, 4500);
   }, []);
 
-  // Keyboard shortcut: Ctrl+` toggles bottom VS Code workbench
+  // Global keyboard shortcuts: Ctrl+` (Workbench) & Ctrl+K (T3-style Command Palette)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key === '`' || e.code === 'Backquote')) {
         e.preventDefault();
         setBottomOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Capture renderer errors & unhandled promise rejections into persistent logs/errors-warnings.log
+  useEffect(() => {
+    const onErr = (ev: ErrorEvent) => {
+      void window.dopeyes.reportRendererError({
+        level: 'error',
+        source: 'window.onerror',
+        message: ev.message || 'Unhandled UI error',
+        stack: ev.error?.stack,
+      });
+    };
+    const onRej = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason;
+      void window.dopeyes.reportRendererError({
+        level: 'error',
+        source: 'unhandledrejection',
+        message: reason instanceof Error ? reason.message : String(reason),
+        stack: reason instanceof Error ? reason.stack : undefined,
+      });
+    };
+    window.addEventListener('error', onErr);
+    window.addEventListener('unhandledrejection', onRej);
+    return () => {
+      window.removeEventListener('error', onErr);
+      window.removeEventListener('unhandledrejection', onRej);
+    };
   }, []);
 
   // Draggable split & bottom resize dividers
@@ -326,6 +359,58 @@ export function App() {
     notify(`Effort actualizado: ${effort}`, 'success');
   };
 
+  const handleUpdateSettings = async (partial: Partial<AppSettings>) => {
+    const next = await window.dopeyes.updateSettings(partial);
+    setData((prev) => (prev ? { ...prev, settings: next } : prev));
+    if (partial.uiLanguage) {
+      notify(
+        partial.uiLanguage === 'en' ? 'UI Language switched to English.' : 'Idioma de interfaz cambiado a Español.',
+        'success'
+      );
+    }
+  };
+
+  const handleSyncModels = async (id: ProviderId) => {
+    const res = await window.dopeyes.syncProviderModels(id);
+    const statuses = id === 'local' ? await window.dopeyes.refreshStatuses('local') : data?.statuses;
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            configs: { ...prev.configs, [id]: res.config },
+            statuses: statuses ?? prev.statuses,
+          }
+        : prev
+    );
+    notify(res.message, res.models.length > 0 ? 'success' : 'info');
+  };
+
+  const handleDetectLocalModels = async () => {
+    const res = await window.dopeyes.detectLocalModels();
+    const statuses = await window.dopeyes.refreshStatuses('local');
+    const boot = await window.dopeyes.bootstrap();
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            configs: { ...prev.configs, local: boot.configs.local },
+            statuses: { ...prev.statuses, local: statuses.local },
+          }
+        : prev
+    );
+    notify(res.message, res.running ? 'success' : 'info');
+  };
+
+  const handleOpenLogsFolder = async () => {
+    await window.dopeyes.openLogsFolder();
+  };
+
+  const handleCopyErrorReport = async () => {
+    const rep = await window.dopeyes.exportErrorReport();
+    await navigator.clipboard.writeText(rep.content);
+    notify(`Diagnostic report copied & saved to ${rep.filePath}`, 'success');
+  };
+
   const handleUpdateUsageLimits = async (payload: UsageLimitsUpdate) => {
     const usage = await window.dopeyes.updateUsageLimits(payload);
     setData((prev) => (prev ? { ...prev, usage } : prev));
@@ -501,6 +586,8 @@ export function App() {
             blender={data.blender}
             workspaceDir={data.settings.workspaceDir}
             defaultCoordinator={data.settings.defaultCoordinator}
+            uiLanguage={data.settings.uiLanguage}
+            onSyncModels={handleSyncModels}
             onPickWorkspace={() => void handlePickWorkspace()}
             onGenerateBrain={handleGenerateBrain}
             onToggleBlenderTunnel={handleToggleBlenderTunnel}
@@ -522,11 +609,13 @@ export function App() {
             extensions={data.extensions}
             brain={data.brain}
             workspaceDir={data.settings.workspaceDir}
+            uiLanguage={data.settings.uiLanguage}
             latestStreamEvent={latestStreamEvent}
             onArtifactCreated={handleArtifactCreated}
             onOpenConnections={() => setActiveModule('connections')}
             onModelChange={handleModelChange}
             onEffortChange={handleEffortChange}
+            onSyncModels={handleSyncModels}
             onNotify={notify}
           />
         );
@@ -669,6 +758,12 @@ export function App() {
             dockedModule={dockedModule}
             workspaceDir={data.settings.workspaceDir}
             recentWorkspaces={data.settings.recentWorkspaces ?? [data.settings.workspaceDir]}
+            settings={data.settings}
+            logsDir={data.logsDir}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+            onOpenLogsFolder={handleOpenLogsFolder}
+            onCopyErrorReport={handleCopyErrorReport}
             onPickWorkspace={handlePickWorkspace}
             onSwitchWorkspace={handleSwitchWorkspace}
             onApplyPreset={handleApplyPreset}
@@ -768,6 +863,23 @@ export function App() {
         }}
         onToggleBottom={() => setBottomOpen((v) => !v)}
         onOptimizeMemory={handleOptimizeMemory}
+      />
+
+      {/* T3 Chat-Inspired Quick Command Palette (Ctrl+K) */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        settings={data.settings}
+        configs={data.configs}
+        statuses={data.statuses}
+        onSelectModule={setActiveModule}
+        onJumpToProvider={handleJumpToProvider}
+        onUpdateSettings={handleUpdateSettings}
+        onSyncProviderModels={handleSyncModels}
+        onDetectLocalModels={handleDetectLocalModels}
+        onOpenLogsFolder={handleOpenLogsFolder}
+        onCopyErrorReport={handleCopyErrorReport}
+        onToggleTerminal={() => setBottomOpen((v) => !v)}
       />
 
       {/* Live Mini-View Popup when an AI searches the Project Brain */}

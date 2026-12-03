@@ -38,6 +38,9 @@ import { WorkbenchService } from './services/workbench';
 import { UsageService } from './services/usage';
 import { MarketplaceService } from './services/marketplace';
 import { BlenderMcpService } from './services/blender';
+import { FastWebSearchService } from './services/websearch';
+import { PersistentLogger } from './services/logger';
+import { detectLocalServer } from './providers/local';
 
 // RAM optimization flags for Chromium / V8
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=384 --expose-gc');
@@ -66,6 +69,8 @@ let workbenchService: WorkbenchService;
 let usageService: UsageService;
 let marketplaceService: MarketplaceService;
 let blenderService: BlenderMcpService;
+let webSearchService: FastWebSearchService;
+let persistentLogger: PersistentLogger;
 let orchestrator: OrchestratorEngine;
 const statusCache = {} as Record<ProviderId, ProviderStatus>;
 
@@ -144,6 +149,7 @@ function registerIpcHandlers(): void {
       settings,
       encryptionAvailable: vault.isEncryptionAvailable(),
       artifactsDir: store.getArtifactsDir(),
+      logsDir: persistentLogger.getLogsDir(),
       brain: brainService.getBrain(settings.workspaceDir),
       extensions: extensionsService.getState(),
       activities: store.getActivities(),
@@ -158,13 +164,48 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('dopeyes:syncProviderModels', async (_e, id: ProviderId) => {
-    const apiKey = vault.getApiKey(id);
     const currentCfg = store.getProviderConfig(id, vault);
+
+    // Local LLM (Ollama / LM Studio) real-time model discovery — no API key needed
+    if (id === 'local') {
+      const customUrl = currentCfg.extra?.baseUrl || vault.getApiKey('local') || undefined;
+      const detected = await detectLocalServer(
+        customUrl && /^https?:\/\//i.test(customUrl) ? customUrl : undefined
+      );
+      if (detected.running && detected.models.length > 0) {
+        const merged = Array.from(new Set([...detected.models, ...(currentCfg.customModels ?? [])])).slice(0, 60);
+        store.updateProviderConfig('local', {
+          customModels: merged,
+          model: detected.models.includes(currentCfg.model)
+            ? currentCfg.model
+            : detected.loadedModels[0] || detected.models[0],
+          extra: {
+            ...(currentCfg.extra ?? {}),
+            baseUrl: detected.baseUrl || 'http://127.0.0.1:11434',
+            backend: detected.backend || 'ollama',
+          },
+        });
+        const updatedCfg = store.getProviderConfig('local', vault);
+        workbenchService.log('Main', 'success', `Local models synced: ${detected.models.join(', ')}`);
+        return {
+          models: merged,
+          config: updatedCfg,
+          message: detected.message,
+        };
+      }
+      return {
+        models: currentCfg.customModels ?? [],
+        config: currentCfg,
+        message: detected.message,
+      };
+    }
+
+    const apiKey = vault.getApiKey(id);
     if (!apiKey) {
       return {
         models: currentCfg.customModels ?? [],
         config: currentCfg,
-        message: 'Necesitas guardar una API Key para sincronizar el catálogo en vivo desde el proveedor.',
+        message: 'Save an API Key to sync live models directly from the provider API (or add any model ID manually below).',
       };
     }
 
@@ -178,6 +219,8 @@ function registerIpcHandlers(): void {
         if (res.ok) {
           const json = (await res.json()) as { data?: Array<{ id: string }> };
           for (const m of json.data ?? []) if (m.id) discovered.push(m.id);
+        } else {
+          persistentLogger.write('warn', 'ModelSync', `Anthropic /v1/models returned ${res.status}`);
         }
       } else if (id === 'codex') {
         const res = await fetch('https://api.openai.com/v1/models', {
@@ -185,25 +228,31 @@ function registerIpcHandlers(): void {
           signal: AbortSignal.timeout(12000),
         });
         if (res.ok) {
-          const json = (await res.json()) as { data?: Array<{ id: string }> };
-          for (const m of json.data ?? []) {
-            if (/^(gpt-|o\d|codex)/i.test(m.id)) discovered.push(m.id);
-          }
+          const json = (await res.json()) as { data?: Array<{ id: string; created?: number }> };
+          const filtered = (json.data ?? [])
+            .filter((m) => /^(gpt-|o\d|codex|chatgpt)/i.test(m.id))
+            .sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+          for (const m of filtered) discovered.push(m.id);
+        } else {
+          persistentLogger.write('warn', 'ModelSync', `OpenAI /v1/models returned ${res.status}`);
         }
       } else if (id === 'antigravity') {
         const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`,
           { signal: AbortSignal.timeout(12000) }
         );
         if (res.ok) {
           const json = (await res.json()) as {
             models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
           };
-          for (const m of json.models ?? []) {
-            if (m.supportedGenerationMethods?.includes('generateContent')) {
-              discovered.push(m.name.replace(/^models\//, ''));
-            }
-          }
+          const geminiModels = (json.models ?? [])
+            .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+            .map((m) => m.name.replace(/^models\//, ''))
+            .filter((name) => /gemini|learnlm|gemma/i.test(name))
+            .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+          discovered.push(...geminiModels);
+        } else {
+          persistentLogger.write('warn', 'ModelSync', `Gemini /v1beta/models returned ${res.status}`);
         }
       } else if (id === 'elevenlabs') {
         const res = await fetch('https://api.elevenlabs.io/v1/models', {
@@ -216,28 +265,30 @@ function registerIpcHandlers(): void {
         }
       }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not fetch live models.';
+      persistentLogger.write('error', 'ModelSync', `${id} sync failed: ${msg}`);
       return {
         models: currentCfg.customModels ?? [],
         config: currentCfg,
-        message: err instanceof Error ? err.message : 'No se pudieron consultar modelos.',
+        message: msg,
       };
     }
 
-    const merged = Array.from(new Set([...discovered, ...(currentCfg.customModels ?? [])])).slice(0, 60);
+    const merged = Array.from(new Set([...discovered, ...(currentCfg.customModels ?? [])])).slice(0, 80);
     store.updateProviderConfig(id, { customModels: merged });
     const updatedCfg = store.getProviderConfig(id, vault);
     workbenchService.log(
       'Main',
       'success',
-      `Modelos sincronizados para ${id}: ${discovered.length} modelos detectados en vivo.`
+      `Live models synced for ${id}: ${discovered.length} models detected.`
     );
     return {
       models: merged,
       config: updatedCfg,
       message:
         discovered.length > 0
-          ? `Sincronizados ${discovered.length} modelos en vivo desde tu cuenta.`
-          : 'No se recibieron modelos nuevos (revisa tu API Key).',
+          ? `Synced ${discovered.length} live models from ${id}.`
+          : 'No new models returned (check your API Key).',
     };
   });
 
@@ -359,6 +410,10 @@ function registerIpcHandlers(): void {
     store.deleteMission(missionId);
     return { ok: true };
   });
+
+  ipcMain.handle('dopeyes:approveAndExecuteMission', async (_e, missionId: string) =>
+    orchestrator.approveAndExecuteMission(missionId)
+  );
 
   ipcMain.handle('dopeyes:executeMission', async (_e, missionId: string) =>
     orchestrator.executeMission(missionId)
@@ -746,6 +801,64 @@ function registerIpcHandlers(): void {
     workbenchService.log('Main', 'success', `Addon Blender generado en ${res.filePath}`);
     return res;
   });
+
+  // Fast Web Search, Quick Tunnels, Local Models & Persistent Logs IPC
+  ipcMain.handle('dopeyes:webSearch', async (_e, query: string) => webSearchService.search(query, 5));
+
+  ipcMain.handle(
+    'dopeyes:startPortTunnel',
+    async (_e, port: number, provider?: 'cloudflared' | 'localtunnel') =>
+      workbenchService.startPortTunnel(port, provider, store.getSettings().workspaceDir)
+  );
+
+  ipcMain.handle('dopeyes:detectLocalModels', async () => {
+    const cfg = store.getProviderConfig('local', vault);
+    const customUrl = cfg.extra?.baseUrl || vault.getApiKey('local') || undefined;
+    const detected = await detectLocalServer(
+      customUrl && /^https?:\/\//i.test(customUrl) ? customUrl : undefined
+    );
+    if (detected.running && detected.models.length > 0) {
+      const merged = Array.from(new Set([...detected.models, ...(cfg.customModels ?? [])])).slice(0, 60);
+      store.updateProviderConfig('local', {
+        customModels: merged,
+        model: detected.models.includes(cfg.model)
+          ? cfg.model
+          : detected.loadedModels[0] || detected.models[0],
+        extra: {
+          ...(cfg.extra ?? {}),
+          baseUrl: detected.baseUrl || 'http://127.0.0.1:11434',
+          backend: detected.backend || 'ollama',
+        },
+      });
+      await checkProviderStatus('local');
+    }
+    return detected;
+  });
+
+  ipcMain.handle('dopeyes:getLogFilesInfo', async () => persistentLogger.getInfo());
+
+  ipcMain.handle('dopeyes:openLogsFolder', async () => {
+    await shell.openPath(persistentLogger.getLogsDir());
+  });
+
+  ipcMain.handle('dopeyes:exportErrorReport', async () => {
+    const connected = PROVIDER_ORDER.filter((id) => statusCache[id]?.connected);
+    const res = persistentLogger.exportDiagnosticReport({
+      workspaceDir: store.getSettings().workspaceDir,
+      connectedProviders: connected,
+    });
+    return res;
+  });
+
+  ipcMain.handle(
+    'dopeyes:reportRendererError',
+    async (
+      _e,
+      payload: { level: 'error' | 'warn'; source: string; message: string; stack?: string }
+    ) => {
+      persistentLogger.write(payload.level, `UI:${payload.source}`, payload.message, payload.stack);
+    }
+  );
 }
 
 function createWindow(): void {
@@ -779,6 +892,16 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  persistentLogger = new PersistentLogger();
+  process.on('uncaughtException', (err) => {
+    persistentLogger.write('error', 'Process:uncaughtException', err.message, err.stack);
+  });
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    const stack = reason instanceof Error ? reason.stack : undefined;
+    persistentLogger.write('error', 'Process:unhandledRejection', msg, stack);
+  });
+
   vault = new SecretVault();
   store = new LocalStore();
   brainService = new ProjectBrainService();
@@ -787,11 +910,13 @@ app.whenReady().then(() => {
   workbenchService = new WorkbenchService(
     (ev) => sendToRenderer('dopeyes:terminalData', ev),
     (ev) => sendToRenderer('dopeyes:terminalExit', ev),
-    (line) => sendToRenderer('dopeyes:outputLog', line)
+    (line) => sendToRenderer('dopeyes:outputLog', line),
+    persistentLogger
   );
   usageService = new UsageService((summary) => sendToRenderer('dopeyes:usageUpdate', summary));
   marketplaceService = new MarketplaceService();
   blenderService = new BlenderMcpService();
+  webSearchService = new FastWebSearchService();
   orchestrator = new OrchestratorEngine(
     vault,
     store,
@@ -799,6 +924,8 @@ app.whenReady().then(() => {
     extensionsService,
     usageService,
     blenderService,
+    webSearchService,
+    persistentLogger,
     (ev: StreamEvent) => {
       if (ev.kind === 'error' && ev.error) {
         workbenchService.log('Orquestador', 'error', `[${ev.provider}] ${ev.error}`);

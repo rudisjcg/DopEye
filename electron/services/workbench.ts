@@ -15,7 +15,8 @@ import type {
   TerminalExitEvent,
   TerminalSessionInfo,
 } from '@shared/types';
-import { runCommandCapture } from '../providers/base';
+import { findBinary, runCommandCapture } from '../providers/base';
+import type { PersistentLogger } from './logger';
 
 interface ActiveTerminal {
   info: TerminalSessionInfo;
@@ -30,7 +31,8 @@ export class WorkbenchService {
   constructor(
     private broadcastTerminalData: (ev: TerminalDataEvent) => void,
     private broadcastTerminalExit: (ev: TerminalExitEvent) => void,
-    private broadcastOutputLog: (line: OutputLogLine) => void
+    private broadcastOutputLog: (line: OutputLogLine) => void,
+    private logger?: PersistentLogger
   ) {}
 
   // --- Output Channels ---
@@ -50,6 +52,7 @@ export class WorkbenchService {
     if (this.outputLogs.length > 500) {
       this.outputLogs = this.outputLogs.slice(-500);
     }
+    this.logger?.write(level, channel, message);
     this.broadcastOutputLog(line);
     return line;
   }
@@ -331,6 +334,32 @@ export class WorkbenchService {
       return { ok: true, message: `Proceso PID ${pid} detenido.` };
     }
     return { ok: false, message: res.stderr.trim() || res.stdout.trim() || 'No se pudo detener el proceso.' };
+  }
+
+  public async startPortTunnel(
+    port: number,
+    preferred: 'cloudflared' | 'localtunnel' = 'cloudflared',
+    cwd: string = process.cwd()
+  ): Promise<{ ok: boolean; sessionId?: string; message: string }> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, message: 'Invalid port number.' };
+    }
+    const cloudflaredBin = await findBinary('cloudflared');
+    const useCloudflared = preferred === 'cloudflared' && Boolean(cloudflaredBin);
+    const cmd = useCloudflared
+      ? `cloudflared tunnel --url http://localhost:${port}`
+      : `npx --yes localtunnel --port ${port}`;
+
+    const term = this.createTerminal({ shell: 'powershell', cwd });
+    setTimeout(() => {
+      this.writeTerminal(term.id, cmd);
+    }, 350);
+
+    const msg = useCloudflared
+      ? `Cloudflare Quick Tunnel started for localhost:${port} in ${term.title}`
+      : `Localtunnel started for localhost:${port} in ${term.title} (install cloudflared for zero-interstitial URLs)`;
+    this.log('Terminal', 'success', msg);
+    return { ok: true, sessionId: term.id, message: msg };
   }
 
   // --- Memory Metrics & RAM Optimization ---

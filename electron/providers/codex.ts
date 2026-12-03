@@ -268,6 +268,11 @@ export const codexAdapter: ProviderAdapter = {
     try {
       const messages: Array<{ role: string; content: string }> = [];
       if (req.systemPrompt) messages.push({ role: 'system', content: req.systemPrompt });
+      if (req.messages && req.messages.length > 0) {
+        for (const m of req.messages) {
+          messages.push({ role: m.role, content: m.content });
+        }
+      }
       messages.push({ role: 'user', content: req.prompt });
 
       const apiEffort = effort === 'xhigh' || effort === 'max' ? 'high' : effort;

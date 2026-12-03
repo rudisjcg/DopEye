@@ -11,12 +11,15 @@ import {
   ChevronRight,
   CircleDashed,
   Copy,
+  FileText,
   FolderOpen,
+  Globe,
   History,
   Loader2,
   Play,
   Plus,
   Send,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -36,6 +39,7 @@ import type {
   ProviderStatus,
   ProviderUsageSummary,
   TaskType,
+  UiLanguage,
 } from '@shared/types';
 import { PROVIDER_ORDER, PROVIDERS_META } from '@shared/providers-meta';
 import { ProviderBadge, ProviderIcon } from '../components/ProviderBadge';
@@ -44,6 +48,7 @@ import { EffortSelector } from '../components/EffortSelector';
 import { UsageInlinePill } from '../components/UsagePanel';
 import { ModelViewer3D } from '../components/ModelViewer3D';
 import { AudioPlayerCard } from '../components/AudioPlayerCard';
+import { tr } from '../i18n/translations';
 
 interface MissionControlViewProps {
   missions: Mission[];
@@ -55,6 +60,8 @@ interface MissionControlViewProps {
   blender: BlenderMcpStatus;
   workspaceDir: string;
   defaultCoordinator: ProviderId;
+  uiLanguage: UiLanguage;
+  onSyncModels: (id: ProviderId) => Promise<void>;
   onPickWorkspace: () => void;
   onGenerateBrain: () => Promise<void>;
   onToggleBlenderTunnel: () => Promise<void>;
@@ -80,7 +87,7 @@ const TEMPLATES = [
   },
 ];
 
-const COORDINATORS: ProviderId[] = ['claude', 'antigravity', 'codex'];
+const COORDINATORS: ProviderId[] = ['claude', 'antigravity', 'codex', 'local'];
 
 export function MissionControlView({
   missions,
@@ -92,6 +99,8 @@ export function MissionControlView({
   blender,
   workspaceDir,
   defaultCoordinator,
+  uiLanguage,
+  onSyncModels,
   onPickWorkspace,
   onGenerateBrain,
   onToggleBlenderTunnel,
@@ -101,6 +110,7 @@ export function MissionControlView({
   onOpenTracker,
   onNotify,
 }: MissionControlViewProps) {
+  const lang = uiLanguage;
   const [goal, setGoal] = useState('');
   const [coordinator, setCoordinator] = useState<ProviderId>(defaultCoordinator || 'claude');
   const [coordinatorModel, setCoordinatorModel] = useState<string>(
@@ -114,6 +124,8 @@ export function MissionControlView({
     extensions.skills.filter((s) => s.enabled).map((s) => s.id)
   );
   const [useBrain, setUseBrain] = useState(true);
+  const [useWebSearch, setUseWebSearch] = useState(false);
+  const [showPlanRawMd, setShowPlanRawMd] = useState(false);
   const [planning, setPlanning] = useState(false);
   const [delegatingSubId, setDelegatingSubId] = useState<string | null>(null);
   const [activeMissionId, setActiveMissionId] = useState<string | null>(missions[0]?.id ?? null);
@@ -173,11 +185,19 @@ export function MissionControlView({
         enabledProviders: selectedProviders,
         skillIds: selectedSkillIds,
         useBrain,
+        useWebSearch,
       });
       onMissionCreatedOrUpdated(mission);
       setActiveMissionId(mission.id);
-      setExpandedStepId(mission.steps[0]?.id ?? null);
-      onNotify(`Plan generado con ${mission.steps.length} pasos delegados.`, 'success');
+      setExpandedStepId(null);
+      onNotify(
+        tr(
+          lang,
+          `Plan .md generado con ${mission.steps.length} pasos. Revísalo y apruébalo para comenzar a implementar.`,
+          `Master plan (.md) generated with ${mission.steps.length} steps. Review & approve to start implementation.`
+        ),
+        'success'
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Error generando el plan', 'error');
     } finally {
@@ -299,26 +319,39 @@ export function MissionControlView({
     });
   };
 
-  const handleExecuteMission = async () => {
+  const handleApproveAndExecuteMission = async () => {
     if (!activeMission) return;
     const missing = Array.from(new Set(activeMission.steps.map((s) => s.provider))).filter(
       (p) => !statuses[p]?.connected
     );
     if (missing.length > 0) {
       onNotify(
-        `Faltan conexiones para: ${missing.map((p) => PROVIDERS_META[p].name).join(', ')}.`,
+        tr(
+          lang,
+          `Faltan conexiones para: ${missing.map((p) => PROVIDERS_META[p].name).join(', ')}.`,
+          `Missing connections for: ${missing.map((p) => PROVIDERS_META[p].name).join(', ')}.`
+        ),
         'error'
       );
       return;
     }
 
     try {
-      await window.dopeyes.executeMission(activeMission.id);
-      onNotify('Ejecución de misión finalizada.', 'success');
+      await window.dopeyes.approveAndExecuteMission(activeMission.id);
+      onNotify(
+        tr(
+          lang,
+          'Implementación finalizada. Revisa el resumen actualizado en el archivo .md.',
+          'Implementation finished. Check the updated summary in the .md plan.'
+        ),
+        'success'
+      );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Error ejecutando la misión', 'error');
+      onNotify(err instanceof Error ? err.message : 'Error executing mission', 'error');
     }
   };
+
+  const handleExecuteMission = handleApproveAndExecuteMission;
 
   const handleExecuteSingleStep = async (step: MissionStep) => {
     if (!activeMission) return;
@@ -416,6 +449,7 @@ export function MissionControlView({
                 config={configs[coordinator]}
                 value={coordinatorModel}
                 onChange={setCoordinatorModel}
+                onSyncModels={onSyncModels}
                 compact
                 className="max-w-[185px]"
               />
@@ -428,6 +462,25 @@ export function MissionControlView({
             />
 
             <UsageInlinePill usage={usage[coordinator]} compact />
+
+            {/* Fast Web Search Toggle */}
+            <button
+              type="button"
+              onClick={() => setUseWebSearch((v) => !v)}
+              className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition ${
+                useWebSearch
+                  ? 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+              }`}
+              title={tr(
+                lang,
+                'Inyectar búsqueda web rápida y compacta (~350 tokens, gratis)',
+                'Inject fast compact web search (~350 tokens, free)'
+              )}
+            >
+              <Globe className="w-3.5 h-3.5 text-sky-400" />
+              {useWebSearch ? 'Web ON' : 'Web'}
+            </button>
 
             {/* Brain Toggle */}
             <button
@@ -738,19 +791,166 @@ export function MissionControlView({
                       className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center gap-1.5"
                     >
                       <Square className="w-3.5 h-3.5" />
-                      Detener
+                      {tr(lang, 'Detener', 'Stop')}
                     </button>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => void handleExecuteMission()}
+                      onClick={() => void handleApproveAndExecuteMission()}
                       className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-emerald-600/20"
                     >
                       <Play className="w-3.5 h-3.5" />
-                      Ejecutar Plan
+                      {activeMission.status === 'awaiting_approval' || !activeMission.approved
+                        ? tr(lang, 'Aprobar e Implementar', 'Approve & Implement')
+                        : tr(lang, 'Re-ejecutar Plan', 'Re-run Plan')}
                     </button>
                   )}
                 </div>
+              </div>
+
+              {/* Master Plan .md Overview & Approval Gate */}
+              <div
+                className={`rounded-2xl border p-4 space-y-3 ${
+                  activeMission.status === 'awaiting_approval' || !activeMission.approved
+                    ? 'border-amber-500/40 bg-amber-500/5'
+                    : activeMission.status === 'completed'
+                      ? 'border-emerald-500/35 bg-emerald-500/5'
+                      : 'border-indigo-500/30 bg-[#121620]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                    <div>
+                      <div className="text-xs font-bold text-white flex items-center gap-2">
+                        {tr(
+                          lang,
+                          `Plan Maestro (.md) — ${activeMission.steps.length} Pasos`,
+                          `Master Plan (.md) — ${activeMission.steps.length} Steps`
+                        )}
+                        {activeMission.status === 'awaiting_approval' || !activeMission.approved ? (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-200">
+                            {tr(lang, 'Pendiente de Aprobación', 'Awaiting Approval')}
+                          </span>
+                        ) : activeMission.status === 'completed' ? (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-200">
+                            {tr(lang, 'Implementado', 'Implemented')}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-200">
+                            {tr(lang, 'Aprobado', 'Approved')}
+                          </span>
+                        )}
+                      </div>
+                      {activeMission.planFilePath && (
+                        <div className="text-[10px] font-mono text-zinc-400 truncate max-w-xl">
+                          {activeMission.planFilePath}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowPlanRawMd((v) => !v)}
+                      className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10.5px] text-zinc-300"
+                    >
+                      {showPlanRawMd ? tr(lang, 'Vista Resumen', 'Overview View') : 'Raw .md'}
+                    </button>
+                    {activeMission.planMarkdown && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(activeMission.planMarkdown || '');
+                          onNotify(tr(lang, 'Plan .md copiado.', 'Plan .md copied.'), 'success');
+                        }}
+                        className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10.5px] text-zinc-300 flex items-center gap-1"
+                      >
+                        <Copy className="w-3 h-3" />
+                        .md
+                      </button>
+                    )}
+                    {activeMission.planFilePath && (
+                      <button
+                        type="button"
+                        onClick={() => void window.dopeyes.openPathInExplorer(activeMission.planFilePath!)}
+                        className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10.5px] text-zinc-300 flex items-center gap-1"
+                      >
+                        <FolderOpen className="w-3 h-3" />
+                        {tr(lang, 'Abrir archivo', 'Open file')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {showPlanRawMd && activeMission.planMarkdown ? (
+                  <pre className="rounded-xl bg-zinc-950 border border-zinc-800 p-3 text-[11px] font-mono text-zinc-200 whitespace-pre-wrap max-h-72 overflow-y-auto">
+                    {activeMission.planMarkdown}
+                  </pre>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {activeMission.steps.map((s, idx) => (
+                        <div
+                          key={s.id}
+                          onClick={() => setExpandedStepId(s.id)}
+                          className="rounded-xl bg-zinc-950/80 border border-zinc-800 hover:border-indigo-500/40 p-2.5 cursor-pointer transition"
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[10.5px] font-bold text-indigo-300">
+                              #{idx + 1} · {s.title}
+                            </span>
+                            <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 text-zinc-400">
+                              {PROVIDERS_META[s.provider]?.name ?? s.provider}
+                            </span>
+                          </div>
+                          {s.description && (
+                            <p className="text-[10.5px] text-zinc-400 mt-1 line-clamp-2">
+                              {s.description}
+                            </p>
+                          )}
+                          <div className="text-[9.5px] font-mono text-zinc-500 mt-1.5 truncate">
+                            {s.model || 'default'} · {s.effort || 'medium'}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {activeMission.implementationSummary && (
+                      <div className="rounded-xl bg-emerald-950/30 border border-emerald-500/25 p-3">
+                        <div className="text-[11px] font-bold text-emerald-300 mb-1">
+                          {tr(lang, 'Resumen Final de Implementación', 'Final Implementation Summary')}
+                        </div>
+                        <pre className="text-[11px] text-zinc-200 whitespace-pre-wrap font-sans leading-relaxed">
+                          {activeMission.implementationSummary}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {(activeMission.status === 'awaiting_approval' || !activeMission.approved) &&
+                  activeMission.status !== 'running' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-500/20">
+                      <div className="text-[11px] text-amber-200/90 flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
+                        {tr(
+                          lang,
+                          '¿Apruebas este plan de pasos para comenzar a implementar? Puedes editar cualquier paso abajo antes de aprobar.',
+                          'Do you approve this step-by-step plan to start implementation? You can edit any step below before approving.'
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleApproveAndExecuteMission()}
+                        className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-emerald-600/25 transition"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {tr(lang, 'Sí, aprobar e implementar ahora', 'Approve & Start Implementation')}
+                      </button>
+                    </div>
+                  )}
               </div>
 
               <div className="space-y-3">

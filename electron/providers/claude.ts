@@ -356,12 +356,20 @@ export const claudeAdapter: ProviderAdapter = {
         xhigh: 10000,
         max: 16000,
       };
+      const apiMessages: Array<{ role: string; content: string }> = [];
+      if (req.messages && req.messages.length > 0) {
+        for (const m of req.messages) {
+          apiMessages.push({ role: m.role, content: m.content });
+        }
+      }
+      apiMessages.push({ role: 'user', content: req.prompt });
+
       const reqBody: Record<string, unknown> = {
         model,
         max_tokens: effort === 'max' ? 24000 : effort === 'xhigh' ? 16000 : 8192,
         stream: true,
         system: req.systemPrompt || undefined,
-        messages: [{ role: 'user', content: req.prompt }],
+        messages: apiMessages,
       };
       if (budgetMap[effort]) {
         reqBody.thinking = { type: 'enabled', budget_tokens: budgetMap[effort] };

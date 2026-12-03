@@ -470,7 +470,7 @@ export function ConnectionsView({
                       onChange={(m) => void handleModelChange(id, m)}
                       className="max-w-[235px]"
                     />
-                    {id !== 'tripo' && cfg.hasApiKey && (
+                    {id !== 'tripo' && (cfg.hasApiKey || id === 'local') && (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -478,6 +478,9 @@ export function ConnectionsView({
                           setBusyId(id);
                           try {
                             const res = await window.dopeyes.syncProviderModels(id);
+                            if (id === 'local') {
+                              await onRefreshStatuses('local');
+                            }
                             onConfigUpdated(id, res.config, st);
                             onNotify(res.message, res.models.length > 0 ? 'success' : 'info');
                           } finally {
@@ -485,10 +488,14 @@ export function ConnectionsView({
                           }
                         }}
                         className="px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[10.5px] text-indigo-200 flex items-center gap-1 shrink-0"
-                        title="Descargar el catálogo real de modelos activos desde tu cuenta API"
+                        title={
+                          id === 'local'
+                            ? 'Detectar modelos corriendo en Ollama / LM Studio'
+                            : 'Descargar el catálogo real de modelos activos desde tu cuenta API'
+                        }
                       >
                         <RefreshCw className={`w-3 h-3 ${isBusy ? 'animate-spin' : ''}`} />
-                        Sync API
+                        {id === 'local' ? 'Detectar Ollama' : 'Sync Live'}
                       </button>
                     )}
                   </div>
@@ -526,7 +533,7 @@ export function ConnectionsView({
                 </div>
 
                 {/* Default Reasoning Effort for LLM Providers */}
-                {(id === 'claude' || id === 'antigravity' || id === 'codex') && (
+                {(id === 'claude' || id === 'antigravity' || id === 'codex' || id === 'local') && (
                   <div className="flex items-center justify-between gap-2 pt-1">
                     <label className="text-[11px] text-zinc-400 shrink-0">Effort por defecto</label>
                     <EffortSelector

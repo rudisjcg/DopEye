@@ -490,35 +490,65 @@ export function BottomWorkbench({
 
         {/* 2. OUTPUT */}
         {activeTab === 'output' && (
-          <div className="h-full overflow-y-auto p-3 font-mono text-[11.5px] space-y-1 bg-[#080a0f]">
-            {filteredOutput.length === 0 ? (
-              <div className="text-zinc-500 text-xs font-sans">Sin registros en este canal.</div>
-            ) : (
-              filteredOutput.map((line) => (
-                <div key={line.id} className="flex items-start gap-2 leading-snug">
-                  <span className="text-zinc-600 shrink-0">
-                    {new Date(line.timestamp).toLocaleTimeString()}
-                  </span>
-                  <span className="px-1.5 rounded bg-zinc-900 border border-zinc-800 text-[10px] text-indigo-300 shrink-0">
-                    {line.channel}
-                  </span>
-                  <span
-                    className={
-                      line.level === 'error'
-                        ? 'text-rose-400'
-                        : line.level === 'warn'
-                          ? 'text-amber-300'
-                          : line.level === 'success'
-                            ? 'text-emerald-300'
-                            : 'text-zinc-300'
-                    }
-                  >
-                    {line.message}
-                  </span>
-                </div>
-              ))
-            )}
-            <div ref={outputEndRef} />
+          <div className="h-full flex flex-col bg-[#080a0f]">
+            <div className="px-3 py-1.5 border-b border-zinc-800/70 flex flex-wrap items-center justify-between gap-2 bg-[#0c0f15] shrink-0">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-zinc-400">
+                <span>Persistent Logs:</span>
+                <span className="font-mono text-zinc-500">logs/errors-warnings.log</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const rep = await window.dopeyes.exportErrorReport();
+                    await navigator.clipboard.writeText(rep.content);
+                    onNotify('Error & warning report copied to clipboard.', 'success');
+                  }}
+                  className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-[10.5px] flex items-center gap-1"
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  Copy Error Report
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void window.dopeyes.openLogsFolder()}
+                  className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10.5px] flex items-center gap-1"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  Logs Folder
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] space-y-1">
+              {filteredOutput.length === 0 ? (
+                <div className="text-zinc-500 text-xs font-sans">Sin registros en este canal.</div>
+              ) : (
+                filteredOutput.map((line) => (
+                  <div key={line.id} className="flex items-start gap-2 leading-snug">
+                    <span className="text-zinc-600 shrink-0">
+                      {new Date(line.timestamp).toLocaleTimeString()}
+                    </span>
+                    <span className="px-1.5 rounded bg-zinc-900 border border-zinc-800 text-[10px] text-indigo-300 shrink-0">
+                      {line.channel}
+                    </span>
+                    <span
+                      className={
+                        line.level === 'error'
+                          ? 'text-rose-400'
+                          : line.level === 'warn'
+                            ? 'text-amber-300'
+                            : line.level === 'success'
+                              ? 'text-emerald-300'
+                              : 'text-zinc-300'
+                      }
+                    >
+                      {line.message}
+                    </span>
+                  </div>
+                ))
+              )}
+              <div ref={outputEndRef} />
+            </div>
           </div>
         )}
 
@@ -700,6 +730,19 @@ export function BottomWorkbench({
                       <td className="px-3 py-1.5 text-indigo-300">{p.url}</td>
                       <td className="px-3 py-1.5">
                         <div className="flex items-center justify-end gap-1.5 font-sans">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await window.dopeyes.startPortTunnel(p.port, 'cloudflared');
+                              onNotify(res.message, res.ok ? 'success' : 'error');
+                              if (res.ok) onSelectTab('terminal');
+                            }}
+                            className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-500/35 text-cyan-200 text-[11px] flex items-center gap-1"
+                            title={`Start quick public tunnel for localhost:${p.port} (cloudflared / localtunnel)`}
+                          >
+                            <Network className="w-3 h-3" />
+                            Tunnel
+                          </button>
                           <button
                             type="button"
                             onClick={() => onOpenPortInWebView(p.url, `localhost:${p.port}`)}

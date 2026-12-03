@@ -85,6 +85,10 @@ export class LocalStore {
         recentWorkspaces: [process.cwd()],
         defaultCoordinator: 'claude',
         useBrainByDefault: true,
+        uiLanguage: 'es',
+        forceEnglishLlm: true,
+        tokenSaverMode: true,
+        fastWebSearchEnabled: true,
       },
       missions: [],
       artifacts: [],
@@ -103,8 +107,9 @@ export class LocalStore {
       if (!parsed) return fallback;
       const legacyDefaults: Record<ProviderId, string[]> = {
         claude: ['claude-sonnet-4-6'],
-        antigravity: ['gemini-2.5-pro', 'gemini-4-neon', 'gemini-4-carbon'],
+        antigravity: ['gemini-2.5-pro'],
         codex: ['gpt-4.1'],
+        local: [],
         tripo: ['v2.5-20250123'],
         elevenlabs: ['eleven_multilingual_v2'],
       };
@@ -133,6 +138,10 @@ export class LocalStore {
             : [parsed.settings?.workspaceDir || fallback.settings.workspaceDir],
           defaultCoordinator: parsed.settings?.defaultCoordinator || 'claude',
           useBrainByDefault: parsed.settings?.useBrainByDefault ?? true,
+          uiLanguage: parsed.settings?.uiLanguage === 'en' ? 'en' : 'es',
+          forceEnglishLlm: parsed.settings?.forceEnglishLlm ?? true,
+          tokenSaverMode: parsed.settings?.tokenSaverMode ?? true,
+          fastWebSearchEnabled: parsed.settings?.fastWebSearchEnabled ?? true,
         },
         missions: Array.isArray(parsed.missions) ? parsed.missions : [],
         artifacts: Array.isArray(parsed.artifacts) ? parsed.artifacts : [],
